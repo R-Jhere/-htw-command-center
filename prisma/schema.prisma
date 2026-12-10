@@ -1,0 +1,611 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String       @id @default(cuid())
+  name         String
+  email        String       @unique
+  passwordHash String
+  status       String       @default("Active")
+  createdAt    DateTime     @default(now())
+  sessions     Session[]
+  memberships  Membership[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  csrfToken String
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model Invitation {
+  id            String    @id @default(cuid())
+  email         String
+  name          String
+  eventId       String
+  roles         String[]
+  customRoleIds String[]  @default([])
+  departmentIds String[]
+  tokenHash     String    @unique
+  expiresAt     DateTime
+  acceptedAt    DateTime?
+  invitedBy     String
+  kind          String    @default("invite")
+  createdAt     DateTime  @default(now())
+}
+
+model Membership {
+  id            String   @id @default(cuid())
+  eventId       String
+  userId        String
+  user          User     @relation(fields: [userId], references: [id])
+  event         Event    @relation(fields: [eventId], references: [id])
+  roles         String[]
+  customRoleIds String[] @default([])
+  departmentIds String[]
+  overrides     Json     @default("[]")
+
+  @@unique([eventId, userId])
+}
+
+model Event {
+  id                     String           @id @default(cuid())
+  name                   String
+  description            String           @default("")
+  theme                  String           @default("")
+  format                 String           @default("")
+  venue                  String?
+  startDate              String
+  endDate                String
+  durationHours          Int              @default(24)
+  status                 String           @default("Proposed")
+  finalistTeams          Int              @default(50)
+  teamSize               Int              @default(4)
+  feePaise               Int              @default(50000)
+  universityPaise        Int              @default(15000000)
+  sponsorshipTargetPaise Int              @default(25000000)
+  contingencyBps         Int              @default(1000)
+  prizeOption            String           @default("Option B")
+  version                Int              @default(1)
+  createdAt              DateTime         @default(now())
+  updatedAt              DateTime         @updatedAt
+  memberships            Membership[]
+  departments            Department[]
+  volunteers             Volunteer[]
+  tasks                  Task[]
+  sponsors               Sponsor[]
+  budget                 BudgetCategory[]
+  expenses               Expense[]
+  inventory              InventoryItem[]
+  prizes                 PrizeAward[]
+  approvals              Approval[]
+  documents              Document[]
+  packages               SponsorPackage[]
+  funding                Funding[]
+  vendors                Vendor[]
+  accessRoles            AccessRole[]
+}
+
+model Department {
+  createdBy    String?
+  id           String                @id @default(cuid())
+  eventId      String
+  event        Event                 @relation(fields: [eventId], references: [id])
+  name         String
+  description  String                @default("")
+  leadName     String?
+  leadUserId   String?
+  plannedSlots Int                   @default(0)
+  status       String                @default("Proposed")
+  assignments  VolunteerAssignment[]
+  tasks        Task[]
+  source       Json?
+  archived     Boolean               @default(false)
+  version      Int                   @default(1)
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Volunteer {
+  createdBy      String?
+  id             String                @id @default(cuid())
+  eventId        String
+  event          Event                 @relation(fields: [eventId], references: [id])
+  name           String
+  email          String?
+  phone          String?
+  userId         String?
+  status         String                @default("Active")
+  briefingStatus String                @default("Not briefed")
+  checkInStatus  String                @default("Not checked in")
+  assignments    VolunteerAssignment[]
+  source         Json?
+  archived       Boolean               @default(false)
+  version        Int                   @default(1)
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Task {
+  createdBy      String?
+  id             String           @id @default(cuid())
+  eventId        String
+  event          Event            @relation(fields: [eventId], references: [id])
+  title          String
+  description    String           @default("")
+  phase          String           @default("Foundation")
+  ownerLabel     String?
+  assignedUserId String?
+  departmentId   String?
+  department     Department?      @relation(fields: [departmentId], references: [id])
+  deadline       String?
+  dateBasis      String           @default("Fixed")
+  offsetDays     Int?
+  fixedDate      String?
+  status         String           @default("Not started")
+  priority       String?
+  nextAction     String?
+  blocker        String?
+  completedAt    DateTime?
+  comments       TaskComment[]
+  dependencies   TaskDependency[] @relation("task")
+  dependents     TaskDependency[] @relation("dependency")
+  source         Json?
+  archived       Boolean          @default(false)
+  version        Int              @default(1)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Sponsor {
+  createdBy        String?
+  id               String                   @id @default(cuid())
+  eventId          String
+  event            Event                    @relation(fields: [eventId], references: [id])
+  name             String
+  website          String?
+  industry         String?
+  contactName      String?
+  email            String?
+  phone            String?
+  package          String?
+  ownerId          String?
+  requestedPaise   Int                      @default(0)
+  committedPaise   Int                      @default(0)
+  contributionType String                   @default("Cash")
+  stage            String                   @default("Lead identified")
+  followUp         String?
+  notes            String                   @default("")
+  payments         SponsorPayment[]
+  activities       SponsorActivity[]
+  deliverables     SponsorDeliverable[]
+  contacts         SponsorContact[]
+  opportunities    SponsorshipOpportunity[]
+  source           Json?
+  archived         Boolean                  @default(false)
+  version          Int                      @default(1)
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model BudgetCategory {
+  createdBy      String?
+  id             String    @id @default(cuid())
+  eventId        String
+  event          Event     @relation(fields: [eventId], references: [id])
+  name           String
+  derivedFrom    String?
+  projectedPaise Int       @default(0)
+  approvedPaise  Int?
+  status         String    @default("Estimate")
+  notes          String    @default("")
+  expenses       Expense[]
+  source         Json?
+  archived       Boolean   @default(false)
+  version        Int       @default(1)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Expense {
+  id               String         @id @default(cuid())
+  eventId          String
+  event            Event          @relation(fields: [eventId], references: [id])
+  description      String
+  categoryId       String
+  category         BudgetCategory @relation(fields: [categoryId], references: [id])
+  amountPaise      Int
+  vendor           String?
+  vendorId         String?
+  vendorRecord     Vendor?        @relation(fields: [vendorId], references: [id])
+  invoiceReference String?
+  status           String         @default("Draft")
+  paymentDate      String?
+  createdBy        String
+  approvedBy       String?
+  source           Json?
+  archived         Boolean        @default(false)
+  version          Int            @default(1)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model InventoryItem {
+  createdBy           String?
+  id                  String              @id @default(cuid())
+  eventId             String
+  event               Event               @relation(fields: [eventId], references: [id])
+  name                String
+  quantityBasis       String              @default("Fixed")
+  unitsPerParticipant Int                 @default(1)
+  extraQuantity       Int                 @default(0)
+  required            Int                 @default(0)
+  ratePaise           Int                 @default(0)
+  supplier            String?
+  notes               String              @default("")
+  movements           InventoryMovement[]
+  orders              InventoryOrder[]
+  source              Json?
+  archived            Boolean             @default(false)
+  version             Int                 @default(1)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model PrizeAward {
+  createdBy String?
+  id        String   @id @default(cuid())
+  eventId   String
+  event     Event    @relation(fields: [eventId], references: [id])
+  name      String
+  optionA   Int
+  optionB   Int
+  source    Json?
+  archived  Boolean  @default(false)
+  version   Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Approval {
+  createdBy    String?
+  id           String             @id @default(cuid())
+  eventId      String
+  event        Event              @relation(fields: [eventId], references: [id])
+  title        String
+  proposal     String             @default("")
+  responsible  String?
+  status       String             @default("Pending")
+  remarks      String             @default("")
+  decisionDate String?
+  decisions    ApprovalDecision[]
+  source       Json?
+  archived     Boolean            @default(false)
+  version      Int                @default(1)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Document {
+  id             String         @id @default(cuid())
+  eventId        String
+  event          Event          @relation(fields: [eventId], references: [id])
+  name           String
+  category       String
+  storageKey     String         @unique
+  mimeType       String
+  size           Int
+  uploadedBy     String
+  departmentId   String?
+  links          DocumentLink[]
+  linkedModule   String?
+  linkedRecordId String?
+  source         Json?
+  archived       Boolean        @default(false)
+  version        Int            @default(1)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model SponsorPackage {
+  createdBy        String?
+  id               String   @id @default(cuid())
+  eventId          String
+  event            Event    @relation(fields: [eventId], references: [id])
+  name             String
+  targetPaise      Int
+  quantityTarget   String
+  contributionType String   @default("Cash")
+  source           Json?
+  archived         Boolean  @default(false)
+  version          Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model Funding {
+  createdBy      String?
+  id             String           @id @default(cuid())
+  eventId        String
+  event          Event            @relation(fields: [eventId], references: [id])
+  name           String
+  expectedPaise  Int              @default(0)
+  confirmedPaise Int              @default(0)
+  receivedPaise  Int              @default(0)
+  receipts       FundingReceipt[]
+  status         String           @default("Unconfirmed")
+  source         Json?
+  archived       Boolean          @default(false)
+  version        Int              @default(1)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([eventId, archived])
+}
+
+model VolunteerAssignment {
+  id            String     @id @default(cuid())
+  volunteerId   String
+  departmentId  String
+  volunteer     Volunteer  @relation(fields: [volunteerId], references: [id])
+  department    Department @relation(fields: [departmentId], references: [id])
+  role          String
+  reportingLead String?
+  shift         String?
+  notes         String?
+  active        Boolean    @default(true)
+
+  @@unique([volunteerId, departmentId])
+}
+
+model TaskDependency {
+  taskId      String
+  dependsOnId String
+  task        Task   @relation("task", fields: [taskId], references: [id])
+  dependsOn   Task   @relation("dependency", fields: [dependsOnId], references: [id])
+
+  @@id([taskId, dependsOnId])
+}
+
+model TaskComment {
+  id        String   @id @default(cuid())
+  taskId    String
+  task      Task     @relation(fields: [taskId], references: [id])
+  authorId  String
+  content   String
+  createdAt DateTime @default(now())
+}
+
+model SponsorPayment {
+  id             String                  @id @default(cuid())
+  opportunityId  String?
+  opportunity    SponsorshipOpportunity? @relation(fields: [opportunityId], references: [id])
+  reversesId     String?                 @unique
+  sponsorId      String
+  sponsor        Sponsor                 @relation(fields: [sponsorId], references: [id])
+  amountPaise    Int
+  receivedAt     String
+  reference      String
+  idempotencyKey String                  @unique
+  recordedBy     String
+  createdAt      DateTime                @default(now())
+}
+
+model SponsorActivity {
+  id        String   @id @default(cuid())
+  sponsorId String
+  sponsor   Sponsor  @relation(fields: [sponsorId], references: [id])
+  actorId   String
+  content   String
+  createdAt DateTime @default(now())
+}
+
+model SponsorDeliverable {
+  id        String  @id @default(cuid())
+  sponsorId String
+  sponsor   Sponsor @relation(fields: [sponsorId], references: [id])
+  title     String
+  status    String  @default("Not started")
+  dueDate   String?
+}
+
+model InventoryMovement {
+  id        String        @id @default(cuid())
+  itemId    String
+  item      InventoryItem @relation(fields: [itemId], references: [id])
+  type      String
+  quantity  Int
+  reference String
+  createdBy String
+  createdAt DateTime      @default(now())
+}
+
+model InventoryOrder {
+  id               String        @id @default(cuid())
+  itemId           String
+  item             InventoryItem @relation(fields: [itemId], references: [id])
+  quantity         Int
+  supplier         String
+  vendorId         String?
+  vendor           Vendor?       @relation(fields: [vendorId], references: [id])
+  version          Int           @default(1)
+  expectedDelivery String?
+  status           String        @default("Ordered")
+}
+
+model ApprovalDecision {
+  id         String   @id @default(cuid())
+  approvalId String
+  approval   Approval @relation(fields: [approvalId], references: [id])
+  status     String
+  remarks    String
+  actorId    String
+  createdAt  DateTime @default(now())
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  eventId   String?
+  actorId   String?
+  action    String
+  module    String
+  recordId  String?
+  before    Json?
+  after     Json?
+  requestId String?
+  createdAt DateTime @default(now())
+
+  @@index([eventId, createdAt])
+}
+
+model ImportBatch {
+  id         String           @id @default(cuid())
+  workbook   String
+  sourceId   String
+  checksum   String
+  status     String
+  eventId    String?
+  report     Json
+  rollbackAt DateTime?
+  importedAt DateTime         @default(now())
+  records    ImportedRecord[]
+}
+
+model ImportedRecord {
+  id               String      @id @default(cuid())
+  batchId          String
+  batch            ImportBatch @relation(fields: [batchId], references: [id])
+  module           String
+  recordId         String
+  worksheet        String
+  range            String
+  validationStatus String
+
+  @@unique([batchId, module, recordId])
+}
+
+model Vendor {
+  createdBy   String?
+  id          String           @id @default(cuid())
+  eventId     String
+  event       Event            @relation(fields: [eventId], references: [id])
+  name        String
+  contactName String?
+  email       String?
+  phone       String?
+  notes       String           @default("")
+  archived    Boolean          @default(false)
+  version     Int              @default(1)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  expenses    Expense[]
+  orders      InventoryOrder[]
+
+  @@index([eventId, archived])
+}
+
+model AccessRole {
+  id          String   @id @default(cuid())
+  eventId     String
+  event       Event    @relation(fields: [eventId], references: [id])
+  name        String
+  permissions Json
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+
+  @@unique([eventId, name])
+}
+
+model SponsorContact {
+  id        String   @id @default(cuid())
+  sponsorId String
+  sponsor   Sponsor  @relation(fields: [sponsorId], references: [id])
+  name      String
+  email     String?
+  phone     String?
+  position  String?
+  version   Int      @default(1)
+  createdAt DateTime @default(now())
+
+  @@index([sponsorId])
+}
+
+model SponsorshipOpportunity {
+  id               String           @id @default(cuid())
+  sponsorId        String
+  sponsor          Sponsor          @relation(fields: [sponsorId], references: [id])
+  name             String
+  package          String?
+  requestedPaise   Int              @default(0)
+  committedPaise   Int              @default(0)
+  contributionType String           @default("Cash")
+  stage            String           @default("Lead identified")
+  nextFollowUp     String?
+  notes            String           @default("")
+  version          Int              @default(1)
+  createdAt        DateTime         @default(now())
+  payments         SponsorPayment[]
+
+  @@index([sponsorId])
+}
+
+model FundingReceipt {
+  id             String   @id @default(cuid())
+  fundingId      String
+  funding        Funding  @relation(fields: [fundingId], references: [id])
+  amountPaise    Int
+  receivedAt     String
+  reference      String
+  recordedBy     String
+  idempotencyKey String   @unique
+  reversesId     String?  @unique
+  createdAt      DateTime @default(now())
+
+  @@index([fundingId])
+}
+
+model DocumentLink {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id])
+  module     String
+  recordId   String
+  createdAt  DateTime @default(now())
+
+  @@unique([documentId, module, recordId])
+  @@index([module, recordId])
+}

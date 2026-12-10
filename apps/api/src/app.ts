@@ -1,0 +1,1690 @@
+import express, {
+  type Response,
+  type NextFunction,
+  type RequestHandler,
+} from "express";
+import cookieParser from "cookie-parser";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import bcrypt from "bcryptjs";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import multer from "multer";
+import { storeDocument, readDocument, removeOrphanDocument } from "./storage";
+import path from "node:path";
+import { db } from "./db";
+import {
+  authenticate,
+  eventAccess,
+  createSession,
+  cookieOptions,
+  hash,
+  token,
+  type AuthRequest,
+} from "./auth";
+import {
+  schemas,
+  scope,
+  scopes,
+  permissionSchema,
+  deadline,
+  eventSchema,
+  budgetTotals,
+  inventoryTotals,
+  progress,
+  csv,
+  roles,
+  date,
+} from "../../../packages/shared/domain";
+import { syncPlanningBudget, syncSponsor, allRecords } from "./services";
+import { registerOperations } from "./operations";
+export const app = express();
+app.disable("x-powered-by");
+if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
+app.use(helmet());
+app.use(express.json({ limit: "1mb" }));
+app.use(cookieParser());
+app.use((req: AuthRequest, res, next) => {
+  req.requestId = randomUUID();
+  res.set("X-Request-Id", req.requestId);
+  res.set("Cache-Control", "no-store");
+  if (
+    !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
+    req.headers.origin !== process.env.APP_ORIGIN
+  )
+    return res.status(403).json({ error: "Request origin denied" });
+  next();
+});
+const wrap =
+  (fn: (req: AuthRequest, res: Response) => Promise<unknown>): RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve(fn(req, res)).catch(next);
+  };
+const fail = (message: string, status = 400) => {
+  throw Object.assign(new Error(message), { status });
+};
+const audit = async (
+  tx: any,
+  req: AuthRequest,
+  action: string,
+  module: string,
+  recordId: string,
+  before?: unknown,
+  after?: unknown,
+) =>
+  tx.auditLog.create({
+    data: {
+      eventId: req.eventId,
+      actorId: req.user?.id,
+      action,
+      module,
+      recordId,
+      before: before ? JSON.parse(JSON.stringify(before)) : undefined,
+      after: after ? JSON.parse(JSON.stringify(after)) : undefined,
+      requestId: req.requestId,
+    },
+  });
+const requireAccess = (req: AuthRequest, module: string, action: string) => {
+  const value = scope(req.access!, module, action);
+  if (!value) fail("Permission denied", 403);
+  return value;
+};
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
+app.get(
+  "/api/v1/health",
+  wrap(async (_req, res) => {
+    await db.$queryRaw`SELECT 1`;
+    res.json({ status: "ok" });
+  }),
+);
+app.post(
+  "/api/v1/auth/login",
+  authLimiter,
+  wrap(async (req, res) => {
+    const input = z
+      .object({
+        email: z.string().email(),
+        password: z.string().min(1).max(128),
+      })
+      .parse(req.body);
+    const user = await db.user.findUnique({
+      where: { email: input.email.toLowerCase() },
+    });
+    const ok = await bcrypt.compare(
+      input.password,
+      user?.passwordHash ||
+        "$2b$12$LQv3c1yqBWVHxkd0LHAkCOYz6TtxT8LNgnJiZ8PYZuZ1B5bQpJPIK",
+    );
+    if (!user || !ok || user.status !== "Active")
+      fail("Invalid email or password", 401);
+    await db.auditLog.create({
+      data: { actorId: user!.id, action: "login", module: "auth" },
+    });
+    const csrfToken = await createSession(res, user!.id);
+    res.json({
+      user: { id: user!.id, name: user!.name, email: user!.email },
+      csrfToken,
+    });
+  }),
+);
+app.post(
+  "/api/v1/invitations/accept",
+  authLimiter,
+  wrap(async (req, res) => {
+    const input = z
+      .object({
+        token: z.string().length(64),
+        password: z.string().min(12).max(128),
+      })
+      .parse(req.body);
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    await db.$transaction(async (tx) => {
+      const invitation = await tx.invitation.findUnique({
+        where: { tokenHash: hash(input.token) },
+      });
+      if (
+        !invitation ||
+        invitation.acceptedAt ||
+        invitation.expiresAt < new Date()
+      )
+        fail("Invitation expired or already used");
+      const claimed = await tx.invitation.updateMany({
+        where: { id: invitation!.id, acceptedAt: null },
+        data: { acceptedAt: new Date() },
+      });
+      if (claimed.count !== 1) fail("Invitation already used", 409);
+      let user;
+      if (invitation!.kind === "recovery") {
+        user = await tx.user.update({
+          where: { email: invitation!.email },
+          data: { passwordHash },
+        });
+        await tx.session.deleteMany({ where: { userId: user.id } });
+      } else {
+        user = await tx.user.create({
+          data: {
+            email: invitation!.email,
+            name: invitation!.name,
+            passwordHash,
+          },
+        });
+        await tx.membership.create({
+          data: {
+            eventId: invitation!.eventId,
+            userId: user.id,
+            roles: invitation!.roles,
+            customRoleIds: invitation!.customRoleIds,
+            departmentIds: invitation!.departmentIds,
+          },
+        });
+      }
+      await tx.auditLog.create({
+        data: {
+          eventId: invitation!.eventId,
+          actorId: user.id,
+          action:
+            invitation!.kind === "recovery"
+              ? "password recovered"
+              : "invitation accepted",
+          module: "auth",
+        },
+      });
+    });
+    res.json({ ok: true });
+  }),
+);
+app.use("/api/v1", authenticate);
+app.get(
+  "/api/v1/auth/me",
+  wrap(async (req, res) => {
+    const memberships = await db.membership.findMany({
+      where: { userId: req.user!.id },
+      include: { event: { select: { id: true, name: true } } },
+    });
+    const hydrated = await Promise.all(
+      memberships.map(async (m) => ({
+        ...m,
+        permissions: (
+          await db.accessRole.findMany({
+            where: { eventId: m.eventId, id: { in: m.customRoleIds } },
+          })
+        ).flatMap((r) => r.permissions as any[]),
+      })),
+    );
+    res.json({
+      user: req.user,
+      csrfToken: res.locals.csrfToken,
+      memberships: hydrated,
+    });
+  }),
+);
+app.post(
+  "/api/v1/auth/logout",
+  wrap(async (req, res) => {
+    await db.session.deleteMany({
+      where: { tokenHash: hash(req.cookies.htw_session) },
+    });
+    res.clearCookie("htw_session", cookieOptions);
+    res.json({ ok: true });
+  }),
+);
+app.post(
+  "/api/v1/auth/revoke-sessions",
+  wrap(async (req, res) => {
+    await db.session.deleteMany({ where: { userId: req.user!.id } });
+    res.clearCookie("htw_session", cookieOptions);
+    res.json({ ok: true });
+  }),
+);
+app.get(
+  "/api/v1/events",
+  wrap(async (req, res) =>
+    res.json(
+      await db.event.findMany({
+        where: { memberships: { some: { userId: req.user!.id } } },
+      }),
+    ),
+  ),
+);
+const router = express.Router({ mergeParams: true });
+app.use("/api/v1/events/:eventId", eventAccess, router);
+const models: Record<string, string> = {
+  departments: "department",
+  volunteers: "volunteer",
+  tasks: "task",
+  sponsors: "sponsor",
+  budget: "budgetCategory",
+  expenses: "expense",
+  inventory: "inventoryItem",
+  prizes: "prizeAward",
+  approvals: "approval",
+  packages: "sponsorPackage",
+  funding: "funding",
+  vendors: "vendor",
+  documents: "document",
+};
+const includes: Record<string, any> = {
+  departments: {
+    assignments: {
+      where: { active: true },
+      select: {
+        id: true,
+        volunteerId: true,
+        role: true,
+        shift: true,
+        volunteer: { select: { name: true } },
+      },
+    },
+  },
+  volunteers: {
+    assignments: { include: { department: { select: { name: true } } } },
+  },
+  tasks: { comments: true, dependencies: true },
+  sponsors: {
+    payments: true,
+    activities: true,
+    deliverables: true,
+    contacts: true,
+    opportunities: { include: { payments: true } },
+  },
+  inventory: { movements: true, orders: true },
+  approvals: { decisions: true },
+  funding: { receipts: true },
+  documents: { links: true },
+};
+function filter(req: AuthRequest, module: string, action = "view") {
+  requireAccess(req, module, action);
+  const allowed = scopes(req.access!, module, action);
+  const base: any = { eventId: req.eventId, archived: false };
+  if (allowed.includes("all")) return base;
+  const options: any[] = [];
+  for (const s of allowed) {
+    if (s === "department") {
+      if (module === "departments")
+        options.push({ id: { in: req.access!.departmentIds } });
+      if (module === "tasks")
+        options.push({ departmentId: { in: req.access!.departmentIds } });
+      if (module === "volunteers")
+        options.push({
+          assignments: {
+            some: {
+              departmentId: { in: req.access!.departmentIds },
+              active: true,
+            },
+          },
+        });
+      if (module === "documents")
+        options.push({ departmentId: { in: req.access!.departmentIds } });
+    }
+    if (s === "assigned") {
+      const key = (
+        {
+          tasks: "assignedUserId",
+          departments: "leadUserId",
+          volunteers: "userId",
+          sponsors: "ownerId",
+        } as Record<string, string>
+      )[module];
+      if (key) options.push({ [key]: req.user!.id });
+    }
+    if (s === "own")
+      options.push({
+        [module === "documents" ? "uploadedBy" : "createdBy"]: req.user!.id,
+      });
+  }
+  return { ...base, OR: options.length ? options : [{ id: "__no_access__" }] };
+}
+async function record(
+  req: AuthRequest,
+  module: string,
+  id: string,
+  action = "view",
+  tx: any = db,
+) {
+  const item = await tx[models[module]].findFirst({
+    where: { AND: [filter(req, module, action), { id }] },
+    include: includes[module],
+  });
+  if (!item) fail("Record not found or inaccessible", 404);
+  return item;
+}
+async function relations(req: AuthRequest, module: string, data: any, tx: any) {
+  if (data.departmentId) {
+    if (
+      !(await tx.department.findFirst({
+        where: { id: data.departmentId, eventId: req.eventId, archived: false },
+      }))
+    )
+      fail("Invalid department");
+    if (
+      scope(req.access!, module, "edit") === "department" &&
+      !req.access!.departmentIds.includes(data.departmentId)
+    )
+      fail("Department access denied", 403);
+  }
+  for (const key of ["assignedUserId", "leadUserId", "userId", "ownerId"])
+    if (
+      data[key] &&
+      !(await tx.membership.findUnique({
+        where: { eventId_userId: { eventId: req.eventId!, userId: data[key] } },
+      }))
+    )
+      fail("Assigned user must belong to this event");
+  if (
+    data.vendorId &&
+    !(await tx.vendor.findFirst({
+      where: { id: data.vendorId, eventId: req.eventId, archived: false },
+    }))
+  )
+    fail("Invalid vendor");
+  if (
+    data.categoryId &&
+    !(await tx.budgetCategory.findFirst({
+      where: { id: data.categoryId, eventId: req.eventId, archived: false },
+    }))
+  )
+    fail("Invalid budget category");
+}
+router.get(
+  "/settings",
+  wrap(async (req, res) => {
+    requireAccess(req, "settings", "view");
+    res.json(await db.event.findUniqueOrThrow({ where: { id: req.eventId } }));
+  }),
+);
+router.patch(
+  "/settings",
+  wrap(async (req, res) => {
+    requireAccess(req, "settings", "edit");
+    const data = eventSchema.parse(req.body),
+      version = z.number().int().parse(req.body.version);
+    const result = await db.$transaction(async (tx) => {
+      const before = await tx.event.findUniqueOrThrow({
+        where: { id: req.eventId },
+      });
+      const changed = await tx.event.updateMany({
+        where: { id: req.eventId, version },
+        data: { ...data, version: { increment: 1 } },
+      });
+      if (!changed.count) fail("Settings changed. Refresh and try again.", 409);
+      const tasks = await tx.task.findMany({
+        where: { eventId: req.eventId, dateBasis: { not: "Fixed" } },
+      });
+      for (const task of tasks)
+        await tx.task.update({
+          where: { id: task.id },
+          data: { deadline: deadline(task, data), version: { increment: 1 } },
+        });
+      await syncPlanningBudget(tx, req.eventId!);
+      await audit(tx, req, "update", "settings", req.eventId!, before, data);
+      return tx.event.findUnique({ where: { id: req.eventId } });
+    });
+    res.json(result);
+  }),
+);
+router.get(
+  "/dashboard",
+  wrap(async (req, res) => {
+    const event = await db.event.findUniqueOrThrow({
+      where: { id: req.eventId },
+    });
+    const result: any = { event };
+    for (const module of [
+      "tasks",
+      "departments",
+      "volunteers",
+      "sponsors",
+      "budget",
+      "expenses",
+      "inventory",
+      "approvals",
+      "funding",
+    ])
+      if (scope(req.access!, module, "view"))
+        result[module] = await (db as any)[models[module]].findMany({
+          where: filter(req, module),
+          include: includes[module],
+        });
+    if (result.tasks) result.taskProgress = progress(result.tasks);
+    if (result.budget) {
+      result.financial = {
+        ...budgetTotals(
+          result.budget.map((b: any) => b.projectedPaise),
+          event.contingencyBps,
+        ),
+        registration: event.finalistTeams * event.teamSize * event.feePaise,
+        actualExpenses:
+          result.expenses
+            ?.filter((e: any) => e.status === "Paid")
+            .reduce((s: number, e: any) => s + e.amountPaise, 0) ?? null,
+        sponsorshipReceived:
+          result.sponsors
+            ?.flatMap((s: any) => s.payments)
+            .reduce((s: number, p: any) => s + p.amountPaise, 0) ?? null,
+      };
+    }
+    res.json(result);
+  }),
+);
+router.get(
+  "/activity",
+  wrap(async (req, res) => {
+    requireAccess(req, "activity", "view");
+    const page = z.coerce
+        .number()
+        .int()
+        .min(1)
+        .default(1)
+        .parse(req.query.page),
+      limit = z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .default(50)
+        .parse(req.query.limit),
+      q = z.string().max(200).optional().parse(req.query.q);
+    const members = await db.membership.findMany({
+      where: { eventId: req.eventId },
+      select: { userId: true },
+    });
+    const where: any = {
+      AND: [
+        {
+          OR: [
+            { eventId: req.eventId },
+            {
+              eventId: null,
+              module: "auth",
+              actorId: { in: members.map((m) => m.userId) },
+            },
+          ],
+        },
+        ...(q
+          ? [
+              {
+                OR: [
+                  { action: { contains: q, mode: "insensitive" } },
+                  { module: { contains: q, mode: "insensitive" } },
+                ],
+              },
+            ]
+          : []),
+      ],
+    };
+    const [items, total] = await Promise.all([
+      db.auditLog.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      db.auditLog.count({ where }),
+    ]);
+    res.json({ items, total, page, limit });
+  }),
+);
+router.get(
+  "/assignees",
+  wrap(async (req, res) => {
+    if (
+      !["tasks", "departments", "volunteers", "sponsors"].some((m) =>
+        scope(req.access!, m, "edit"),
+      )
+    )
+      fail("Permission denied", 403);
+    const isLead = !req.access!.roles.some((r) =>
+      ["Super Admin", "Admin"].includes(r),
+    );
+    const memberships = await db.membership.findMany({
+      where: {
+        eventId: req.eventId,
+        ...(isLead && req.access!.roles.includes("Department Lead")
+          ? { departmentIds: { hasSome: req.access!.departmentIds } }
+          : {}),
+      },
+      select: { user: { select: { id: true, name: true, status: true } } },
+    });
+    res.json({
+      items: memberships
+        .filter((m) => m.user.status === "Active")
+        .map((m) => ({ id: m.user.id, name: m.user.name })),
+    });
+  }),
+);
+router.get(
+  "/users",
+  wrap(async (req, res) => {
+    requireAccess(req, "users", "view");
+    res.json({
+      items: await db.membership.findMany({
+        where: { eventId: req.eventId },
+        include: {
+          user: { select: { id: true, name: true, email: true, status: true } },
+        },
+      }),
+    });
+  }),
+);
+router.post(
+  "/invitations",
+  wrap(async (req, res) => {
+    requireAccess(req, "users", "manage");
+    const data = z
+      .object({
+        email: z.string().email(),
+        name: z.string().min(1).max(100),
+        roles: z.array(z.enum(roles)),
+        customRoleIds: z.array(z.string()).default([]),
+        departmentIds: z.array(z.string()).default([]),
+        kind: z.enum(["invite", "recovery"]).default("invite"),
+      })
+      .parse(req.body);
+    if (!data.roles.length && !data.customRoleIds.length)
+      fail("Assign at least one role");
+    if (
+      (await db.accessRole.count({
+        where: { id: { in: data.customRoleIds }, eventId: req.eventId },
+      })) !== data.customRoleIds.length
+    )
+      fail("Invalid custom roles");
+    const existing = await db.user.findUnique({
+      where: { email: data.email.toLowerCase() },
+    });
+    if (data.kind === "invite" && existing) fail("User already exists");
+    if (
+      data.kind === "recovery" &&
+      (!existing ||
+        !(await db.membership.findUnique({
+          where: {
+            eventId_userId: { eventId: req.eventId!, userId: existing.id },
+          },
+        })))
+    )
+      fail("Recovery user is not a member of this event");
+    const count = await db.department.count({
+      where: { id: { in: data.departmentIds }, eventId: req.eventId },
+    });
+    if (count !== data.departmentIds.length) fail("Invalid departments");
+    const raw = token();
+    await db.$transaction(async (tx) => {
+      await tx.invitation.create({
+        data: {
+          ...data,
+          email: data.email.toLowerCase(),
+          eventId: req.eventId!,
+          invitedBy: req.user!.id,
+          tokenHash: hash(raw),
+          expiresAt: new Date(Date.now() + 48 * 3600000),
+        },
+      });
+      await audit(tx, req, "invite", "users", data.email, undefined, {
+        email: data.email,
+        roles: data.roles,
+        kind: data.kind,
+      });
+    });
+    res
+      .status(201)
+      .json({
+        url: process.env.APP_ORIGIN + "/?invite=" + raw,
+        expiresInHours: 48,
+      });
+  }),
+);
+router.patch(
+  "/users/:id",
+  wrap(async (req, res) => {
+    requireAccess(req, "users", "manage");
+    const data = z
+      .object({
+        roles: z.array(z.enum(roles)),
+        customRoleIds: z.array(z.string()).default([]),
+        departmentIds: z.array(z.string()),
+        status: z.enum(["Active", "Suspended"]),
+        overrides: z.array(permissionSchema).default([]),
+      })
+      .parse(req.body);
+    if (!data.roles.length && !data.customRoleIds.length)
+      fail("Assign at least one role");
+    if (
+      (await db.accessRole.count({
+        where: { id: { in: data.customRoleIds }, eventId: req.eventId },
+      })) !== data.customRoleIds.length
+    )
+      fail("Invalid custom roles");
+    if (req.params.id === req.user!.id)
+      fail("Use another Super Admin to change your own access");
+    if (
+      (await db.department.count({
+        where: { id: { in: data.departmentIds }, eventId: req.eventId },
+      })) !== data.departmentIds.length
+    )
+      fail("Invalid departments");
+    await db.$transaction(async (tx) => {
+      const before = await tx.membership.findUniqueOrThrow({
+        where: {
+          eventId_userId: {
+            eventId: req.eventId!,
+            userId: String(req.params.id),
+          },
+        },
+      });
+      await tx.membership.update({
+        where: { id: before.id },
+        data: {
+          roles: data.roles,
+          customRoleIds: data.customRoleIds,
+          departmentIds: data.departmentIds,
+          overrides: data.overrides,
+        },
+      });
+      await tx.user.update({
+        where: { id: before.userId },
+        data: { status: data.status },
+      });
+      await tx.session.deleteMany({ where: { userId: before.userId } });
+      await audit(
+        tx,
+        req,
+        "access changed",
+        "users",
+        before.userId,
+        before,
+        data,
+      );
+    });
+    res.json({ ok: true });
+  }),
+);
+// Append-only financial and decision workflows use serializable transactions.
+const serial = async (fn: (tx: any) => Promise<any>) =>
+  db.$transaction(fn, { isolationLevel: "Serializable" });
+router.post(
+  "/sponsors/:id/payments",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        amountPaise: z.number().int().positive().max(2_000_000_000),
+        receivedAt: date,
+        reference: z.string().min(1).max(300),
+        opportunityId: z.string().nullable().optional(),
+        idempotencyKey: z.string().uuid(),
+      })
+      .parse(req.body);
+    const result = await serial(async (tx) => {
+      const sponsor = await record(
+        req,
+        "sponsors",
+        String(req.params.id),
+        "edit",
+        tx,
+      );
+      if (sponsor.opportunities.length && !data.opportunityId)
+        fail("Select the opportunity for this receipt");
+      if (
+        data.opportunityId &&
+        !sponsor.opportunities.some(
+          (o: any) =>
+            o.id === data.opportunityId && o.contributionType === "Cash",
+        )
+      )
+        fail("Invalid cash opportunity");
+      if (sponsor.contributionType !== "Cash")
+        fail("Cash payments cannot be recorded against in-kind contributions");
+      const existing = await tx.sponsorPayment.findUnique({
+        where: { idempotencyKey: data.idempotencyKey },
+      });
+      if (existing) {
+        if (
+          existing.sponsorId !== sponsor.id ||
+          existing.amountPaise !== data.amountPaise ||
+          existing.reference !== data.reference ||
+          existing.receivedAt !== data.receivedAt ||
+          (existing.opportunityId || null) !== (data.opportunityId || null)
+        )
+          fail("Idempotency key conflict", 409);
+        return existing;
+      }
+      const payment = await tx.sponsorPayment.create({
+        data: { ...data, sponsorId: sponsor.id, recordedBy: req.user!.id },
+      });
+      await audit(
+        tx,
+        req,
+        "payment recorded",
+        "sponsors",
+        sponsor.id,
+        undefined,
+        payment,
+      );
+      return payment;
+    });
+    res.status(201).json(result);
+  }),
+);
+router.post(
+  "/expenses/:id/transition",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        status: z.enum([
+          "Submitted",
+          "Approved",
+          "Paid",
+          "Rejected",
+          "Cancelled",
+        ]),
+        paymentDate: date.optional(),
+      })
+      .parse(req.body);
+    res.json(
+      await serial(async (tx) => {
+        const before = await record(
+          req,
+          "expenses",
+          String(req.params.id),
+          data.status === "Approved" || data.status === "Rejected"
+            ? "approve"
+            : "edit",
+          tx,
+        );
+        const allowed: Record<string, string[]> = {
+          Draft: ["Submitted", "Cancelled"],
+          Submitted: ["Approved", "Rejected", "Cancelled"],
+          Approved: ["Paid", "Cancelled"],
+          Rejected: ["Submitted", "Cancelled"],
+        };
+        if (!allowed[before.status]?.includes(data.status))
+          fail("Invalid expense transition");
+        if (data.status === "Paid" && !data.paymentDate)
+          fail("Payment date is required");
+        const after = await tx.expense.update({
+          where: { id: before.id },
+          data: {
+            status: data.status,
+            paymentDate: data.status === "Paid" ? data.paymentDate : undefined,
+            approvedBy: data.status === "Approved" ? req.user!.id : undefined,
+            version: { increment: 1 },
+          },
+        });
+        await audit(
+          tx,
+          req,
+          "status changed",
+          "expenses",
+          before.id,
+          before,
+          after,
+        );
+        return after;
+      }),
+    );
+  }),
+);
+router.post(
+  "/approvals/:id/decisions",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        status: z.enum(["Approved", "Rejected", "Pending"]),
+        remarks: z.string().min(1).max(3000),
+      })
+      .parse(req.body);
+    res.json(
+      await serial(async (tx) => {
+        const before = await record(
+          req,
+          "approvals",
+          String(req.params.id),
+          "approve",
+          tx,
+        );
+        await tx.approvalDecision.create({
+          data: { ...data, approvalId: before.id, actorId: req.user!.id },
+        });
+        const after = await tx.approval.update({
+          where: { id: before.id },
+          data: {
+            ...data,
+            decisionDate: new Date().toISOString().slice(0, 10),
+            version: { increment: 1 },
+          },
+        });
+        await audit(tx, req, "decision", "approvals", before.id, before, after);
+        return after;
+      }),
+    );
+  }),
+);
+router.post(
+  "/volunteers/:id/assignments",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        departmentId: z.string(),
+        role: z.string().min(1).max(100),
+        reportingLead: z.string().max(100).optional(),
+        shift: z.string().max(300).optional(),
+        notes: z.string().max(3000).optional(),
+        active: z.boolean().default(true),
+      })
+      .parse(req.body);
+    res.json(
+      await serial(async (tx) => {
+        const v = await record(
+          req,
+          "volunteers",
+          String(req.params.id),
+          "edit",
+          tx,
+        );
+        await relations(req, "volunteers", data, tx);
+        const a = await tx.volunteerAssignment.upsert({
+          where: {
+            volunteerId_departmentId: {
+              volunteerId: v.id,
+              departmentId: data.departmentId,
+            },
+          },
+          create: { ...data, volunteerId: v.id },
+          update: data,
+        });
+        await audit(tx, req, "assignment", "volunteers", v.id, undefined, a);
+        return a;
+      }),
+    );
+  }),
+);
+router.post(
+  "/tasks/:id/comments",
+  wrap(async (req, res) => {
+    const content = z.string().trim().min(1).max(5000).parse(req.body.content);
+    res.status(201).json(
+      await db.$transaction(async (tx) => {
+        const task = await record(
+          req,
+          "tasks",
+          String(req.params.id),
+          "edit",
+          tx,
+        );
+        const comment = await tx.taskComment.create({
+          data: { taskId: task.id, authorId: req.user!.id, content },
+        });
+        await audit(tx, req, "comment", "tasks", task.id, undefined, comment);
+        return comment;
+      }),
+    );
+  }),
+);
+router.post(
+  "/tasks/:id/dependencies",
+  wrap(async (req, res) => {
+    const dependsOnId = z.string().parse(req.body.dependsOnId);
+    res.json(
+      await serial(async (tx) => {
+        const task = await record(
+          req,
+          "tasks",
+          String(req.params.id),
+          "edit",
+          tx,
+        );
+        await record(req, "tasks", dependsOnId, "view", tx);
+        const edges = await tx.taskDependency.findMany({
+          where: { task: { eventId: req.eventId } },
+        });
+        const seen = new Set<string>();
+        const visit = (id: string): boolean => {
+          if (id === task.id) return true;
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return edges
+            .filter((e: any) => e.taskId === id)
+            .some((e: any) => visit(e.dependsOnId));
+        };
+        if (visit(dependsOnId)) fail("Dependency would create a cycle");
+        const edge = await tx.taskDependency.create({
+          data: { taskId: task.id, dependsOnId },
+        });
+        await audit(tx, req, "dependency", "tasks", task.id, undefined, edge);
+        return edge;
+      }),
+    );
+  }),
+);
+router.post(
+  "/sponsors/:id/activities",
+  wrap(async (req, res) => {
+    const content = z.string().min(1).max(5000).parse(req.body.content);
+    const item = await record(req, "sponsors", String(req.params.id), "edit");
+    res.json(
+      await db.$transaction(async (tx) => {
+        const activity = await tx.sponsorActivity.create({
+          data: { sponsorId: item.id, actorId: req.user!.id, content },
+        });
+        await audit(
+          tx,
+          req,
+          "activity",
+          "sponsors",
+          item.id,
+          undefined,
+          activity,
+        );
+        return activity;
+      }),
+    );
+  }),
+);
+router.post(
+  "/sponsors/:id/deliverables",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        title: z.string().min(1).max(300),
+        status: z.enum(["Not started", "In progress", "Completed"]),
+        dueDate: date.optional(),
+      })
+      .parse(req.body);
+    const item = await record(req, "sponsors", String(req.params.id), "edit");
+    res.json(
+      await db.$transaction(async (tx) => {
+        const deliverable = await tx.sponsorDeliverable.create({
+          data: { ...data, sponsorId: item.id },
+        });
+        await audit(
+          tx,
+          req,
+          "deliverable",
+          "sponsors",
+          item.id,
+          undefined,
+          deliverable,
+        );
+        return deliverable;
+      }),
+    );
+  }),
+);
+router.post(
+  "/inventory/:id/movements",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        type: z.enum(["Received", "Issued", "Adjustment"]),
+        quantity: z
+          .number()
+          .int()
+          .min(-100000)
+          .max(100000)
+          .refine((n) => n !== 0),
+        reference: z.string().min(1).max(300),
+      })
+      .refine((v) => v.type === "Adjustment" || v.quantity > 0)
+      .parse(req.body);
+    res.json(
+      await serial(async (tx) => {
+        const item = await record(
+          req,
+          "inventory",
+          String(req.params.id),
+          "edit",
+          tx,
+        );
+        const next = inventoryTotals({
+          ...item,
+          movements: [...item.movements, data],
+        });
+        if (next.onHand < 0) fail("Insufficient stock");
+        const movement = await tx.inventoryMovement.create({
+          data: { ...data, itemId: item.id, createdBy: req.user!.id },
+        });
+        await audit(
+          tx,
+          req,
+          "stock movement",
+          "inventory",
+          item.id,
+          undefined,
+          movement,
+        );
+        return movement;
+      }),
+    );
+  }),
+);
+router.post(
+  "/inventory/:id/orders",
+  wrap(async (req, res) => {
+    const data = z
+      .object({
+        quantity: z.number().int().positive().max(100000),
+        supplier: z.string().min(1).max(200),
+        expectedDelivery: date.optional(),
+      })
+      .parse(req.body);
+    const item = await record(req, "inventory", String(req.params.id), "edit");
+    res.json(
+      await db.$transaction(async (tx) => {
+        const order = await tx.inventoryOrder.create({
+          data: { ...data, itemId: item.id },
+        });
+        await audit(tx, req, "order", "inventory", item.id, undefined, order);
+        return order;
+      }),
+    );
+  }),
+);
+router.post(
+  "/inventory/:id/orders/:orderId/cancel",
+  wrap(async (req, res) => {
+    const item = await record(req, "inventory", String(req.params.id), "edit");
+    res.json(
+      await db.$transaction(async (tx) => {
+        const order = await tx.inventoryOrder.findFirstOrThrow({
+          where: { id: String(req.params.orderId), itemId: item.id },
+        });
+        if (!["Ordered", "Confirmed"].includes(order.status))
+          fail("Only open, undispatched orders may be cancelled");
+        const updated = await tx.inventoryOrder.update({
+          where: { id: order.id },
+          data: { status: "Cancelled", version: { increment: 1 } },
+        });
+        await audit(
+          tx,
+          req,
+          "order cancelled",
+          "inventory",
+          item.id,
+          order,
+          updated,
+        );
+        return updated;
+      }),
+    );
+  }),
+);
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+});
+router.post(
+  "/documents",
+  upload.single("file"),
+  wrap(async (req, res) => {
+    requireAccess(req, "documents", "create");
+    if (!req.file) fail("Choose a file");
+    const file = req.file!;
+    const signatures: Record<string, (b: Buffer) => boolean> = {
+      "application/pdf": (b) => b.subarray(0, 5).toString() === "%PDF-",
+      "image/png": (b) =>
+        b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+      "image/jpeg": (b) => b[0] === 255 && b[1] === 216 && b[2] === 255,
+    };
+    if (!signatures[file.mimetype]?.(file.buffer))
+      fail("Only valid PDF, PNG and JPEG files are accepted");
+    const category = z.string().min(1).max(100).parse(req.body.category);
+    const departmentId =
+      z.string().optional().parse(req.body.departmentId) || null;
+    if (departmentId) {
+      await record(req, "departments", departmentId, "view");
+    }
+    if (
+      scope(req.access!, "documents", "create") === "department" &&
+      (!departmentId || !req.access!.departmentIds.includes(departmentId))
+    )
+      fail("Choose an authorized department", 403);
+    let linked: any = null;
+    if (req.body.linkedModule || req.body.linkedRecordId) {
+      const module = z
+        .enum([
+          "tasks",
+          "departments",
+          "volunteers",
+          "sponsors",
+          "expenses",
+          "inventory",
+          "approvals",
+          "funding",
+          "vendors",
+        ])
+        .parse(req.body.linkedModule);
+      const target = await record(
+        req,
+        module,
+        z.string().parse(req.body.linkedRecordId),
+        "view",
+      );
+      linked = { module, recordId: target.id };
+    }
+    const storageKey = randomUUID();
+    await storeDocument(storageKey, file.buffer, file.mimetype);
+    try {
+      res.status(201).json(
+        await db.$transaction(async (tx) => {
+          const doc = await tx.document.create({
+            data: {
+              eventId: req.eventId!,
+              name: path.basename(file.originalname).slice(0, 255),
+              category,
+              storageKey,
+              mimeType: file.mimetype,
+              size: file.size,
+              uploadedBy: req.user!.id,
+              departmentId,
+              ...(linked ? { links: { create: linked } } : {}),
+            },
+          });
+          await audit(tx, req, "uploaded", "documents", doc.id, undefined, {
+            name: doc.name,
+            size: doc.size,
+          });
+          return { ...doc, storageKey: undefined };
+        }),
+      );
+    } catch (error) {
+      await removeOrphanDocument(storageKey).catch(() => {});
+      throw error;
+    }
+  }),
+);
+router.get(
+  "/documents/:id/download",
+  wrap(async (req, res) => {
+    const doc = await record(req, "documents", String(req.params.id));
+    const contents = await readDocument(doc.storageKey);
+    res.type(doc.mimeType).attachment(doc.name).send(contents);
+  }),
+);
+router.get(
+  "/reports/:kind",
+  wrap(async (req, res) => {
+    const kind = String(req.params.kind);
+    const reportModules: Record<string, string> = {
+      "event-overview": "settings",
+      "budget-summary": "budget",
+      "expense-report": "expenses",
+      "sponsorship-pipeline": "sponsors",
+      "sponsorship-receipts": "sponsors",
+      "department-staffing": "departments",
+      "volunteer-assignments": "volunteers",
+      "task-progress": "tasks",
+      "overdue-tasks": "tasks",
+      "inventory-status": "inventory",
+      "approval-status": "approvals",
+    };
+    const module = reportModules[kind];
+    if (!module) fail("Report not found", 404);
+    requireAccess(req, module, "export");
+    let rows: any[] = [];
+    if (module === "settings") {
+      const event = await db.event.findUniqueOrThrow({
+        where: { id: req.eventId },
+      });
+      rows = [
+        {
+          event: event.name,
+          status: event.status,
+          start: event.startDate,
+          end: event.endDate,
+          venue: event.venue,
+          participantTarget: event.finalistTeams * event.teamSize,
+          proposedFeePaise: event.feePaise,
+          projectedRegistrationPaise:
+            event.finalistTeams * event.teamSize * event.feePaise,
+          unconfirmedUniversityPaise: event.universityPaise,
+          sponsorshipTargetPaise: event.sponsorshipTargetPaise,
+        },
+      ];
+    } else {
+      const records = await allRecords((db as any)[models[module]], {
+        where: filter(req, module, "export"),
+        include: includes[module],
+      });
+      if (kind === "budget-summary") {
+        const expenses = scope(req.access!, "expenses", "view")
+          ? await db.expense.findMany({ where: filter(req, "expenses") })
+          : null;
+        rows = records.map((r: any) => {
+          const actual =
+            expenses
+              ?.filter((e) => e.categoryId === r.id && e.status === "Paid")
+              .reduce((s, e) => s + e.amountPaise, 0) ?? null;
+          return {
+            category: r.name,
+            projectedPaise: r.projectedPaise,
+            approvedPaise: r.approvedPaise,
+            committedPaise:
+              expenses
+                ?.filter(
+                  (e) => e.categoryId === r.id && e.status === "Approved",
+                )
+                .reduce((s, e) => s + e.amountPaise, 0) ?? null,
+            actualPaise: actual,
+            remainingPaise: actual == null ? null : r.projectedPaise - actual,
+            variancePaise: actual == null ? null : actual - r.projectedPaise,
+          };
+        });
+      } else if (kind === "sponsorship-receipts")
+        rows = records.flatMap((s: any) =>
+          s.payments.map((p: any) => ({
+            organization: s.name,
+            amountPaise: p.amountPaise,
+            receivedAt: p.receivedAt,
+            reference: p.reference,
+            recordedBy: p.recordedBy,
+          })),
+        );
+      else if (kind === "sponsorship-pipeline")
+        rows = records.map((s: any) => ({
+          organization: s.name,
+          stage: s.stage,
+          type: s.contributionType,
+          requestedPaise: s.requestedPaise,
+          committedPaise: s.committedPaise,
+          receivedPaise: s.payments.reduce(
+            (n: number, p: any) => n + p.amountPaise,
+            0,
+          ),
+          followUp: s.followUp,
+        }));
+      else if (kind === "department-staffing")
+        rows = records.map((r: any) => ({
+          department: r.name,
+          lead: r.leadName,
+          planned: r.plannedSlots,
+          assigned: r.assignments.length,
+          open: Math.max(0, r.plannedSlots - r.assignments.length),
+        }));
+      else if (kind === "volunteer-assignments")
+        rows = records.flatMap((r: any) =>
+          r.assignments
+            .filter((a: any) => a.active)
+            .map((a: any) => ({
+              volunteer: r.name,
+              department: a.department.name,
+              role: a.role,
+              lead: a.reportingLead,
+              shift: a.shift,
+              briefing: r.briefingStatus,
+              checkIn: r.checkInStatus,
+            })),
+        );
+      else if (kind === "inventory-status")
+        rows = records.map((r: any) => ({
+          item: r.name,
+          required: r.required,
+          ratePaise: r.ratePaise,
+          projectedPaise: r.required * r.ratePaise,
+          ...inventoryTotals(r),
+        }));
+      else if (kind === "task-progress" || kind === "overdue-tasks")
+        rows = records
+          .filter(
+            (r: any) =>
+              kind !== "overdue-tasks" ||
+              (r.deadline &&
+                r.deadline <
+                  new Intl.DateTimeFormat("en-CA", {
+                    timeZone: "Asia/Kolkata",
+                  }).format(new Date()) &&
+                !["Completed", "Cancelled"].includes(r.status)),
+          )
+          .map((r: any) => ({
+            task: r.title,
+            phase: r.phase,
+            owner: r.ownerLabel,
+            status: r.status,
+            deadline: r.deadline,
+            blocker: r.blocker,
+          }));
+      else
+        rows = records.map(
+          ({ source, eventId, version, archived, decisions, ...r }: any) => r,
+        );
+    }
+    if (req.query.format === "json")
+      return res.json({ items: rows, total: rows.length });
+    res
+      .type("text/csv")
+      .attachment(kind + ".csv")
+      .send(csv(rows));
+  }),
+);
+
+registerOperations(router, {
+  db,
+  wrap,
+  fail,
+  audit,
+  requireAccess,
+  record,
+  filter,
+  models,
+  includes,
+  relations,
+  serial,
+});
+for (const [module, model] of Object.entries(models)) {
+  router.get(
+    "/" + module,
+    wrap(async (req, res) => {
+      const where = filter(req, module);
+      const page = z.coerce
+          .number()
+          .int()
+          .min(1)
+          .max(10000)
+          .default(1)
+          .parse(req.query.page),
+        limit = z.coerce
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .default(50)
+          .parse(req.query.limit);
+      const q = z.string().max(200).optional().parse(req.query.q);
+      const status = z.string().max(50).optional().parse(req.query.status);
+      if (
+        status &&
+        ["tasks", "approvals", "sponsors", "expenses"].includes(module)
+      )
+        where[module === "sponsors" ? "stage" : "status"] = status;
+      if (req.query.mine === "true" && module === "tasks")
+        where.AND = [...(where.AND || []), { assignedUserId: req.user!.id }];
+      if (req.query.departmentId && ["tasks", "volunteers"].includes(module)) {
+        const id = z.string().max(100).parse(req.query.departmentId);
+        where.AND = [
+          ...(where.AND || []),
+          module === "tasks"
+            ? { departmentId: id }
+            : { assignments: { some: { departmentId: id, active: true } } },
+        ];
+      }
+      const title = ["tasks", "approvals"].includes(module)
+        ? "title"
+        : module === "expenses"
+          ? "description"
+          : "name";
+      if (q) where[title] = { contains: q, mode: "insensitive" };
+      const [items, total] = await Promise.all([
+        (db as any)[model].findMany({
+          where,
+          include: includes[module],
+          orderBy: { createdAt: "asc" },
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+        (db as any)[model].count({ where }),
+      ]);
+      res.json({
+        items: items.map((i: any) =>
+          module === "documents" ? { ...i, storageKey: undefined } : i,
+        ),
+        total,
+        page,
+        limit,
+      });
+    }),
+  );
+  router.get(
+    "/" + module + "/export",
+    wrap(async (req, res) => {
+      const where = filter(req, module, "export");
+      const items = await allRecords((db as any)[model], { where });
+      res
+        .type("text/csv")
+        .attachment(module + ".csv")
+        .send(csv(items.map(({ storageKey, ...i }: any) => i)));
+    }),
+  );
+  if (module === "documents") continue;
+  const schema = schemas[module as keyof typeof schemas];
+  router.post(
+    "/" + module,
+    wrap(async (req, res) => {
+      const access = requireAccess(req, module, "create");
+      if (module === "departments" && access !== "all")
+        fail("Only administrators can create departments", 403);
+      const data: any = schema.parse(req.body);
+      if (
+        module === "budget" &&
+        (data.approvedPaise != null || data.status === "Approved")
+      )
+        requireAccess(req, "budget", "approve");
+      res.status(201).json(
+        await db.$transaction(async (tx) => {
+          await relations(req, module, data, tx);
+          if (
+            access === "department" &&
+            module === "tasks" &&
+            !data.departmentId
+          )
+            fail("An assigned department is required");
+          if (module === "tasks")
+            data.deadline = deadline(
+              data,
+              await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
+            );
+          if (module === "tasks" && data.status === "Completed")
+            data.completedAt = new Date();
+          if (module === "expenses") {
+            data.createdBy = req.user!.id;
+            data.status = "Draft";
+          }
+          const item = await (tx as any)[model].create({
+            data: { ...data, eventId: req.eventId, createdBy: req.user!.id },
+          });
+          if (access === "department" && module === "volunteers") {
+            const departmentId = z.string().parse(req.body.departmentId);
+            if (!req.access!.departmentIds.includes(departmentId))
+              fail("Assigned department required", 403);
+            await tx.volunteerAssignment.create({
+              data: { volunteerId: item.id, departmentId, role: "Volunteer" },
+            });
+          }
+          if (["prizes", "inventory"].includes(module))
+            await syncPlanningBudget(tx, req.eventId!);
+          await audit(tx, req, "created", module, item.id, undefined, item);
+          return item;
+        }),
+      );
+    }),
+  );
+  router.patch(
+    "/" + module + "/:id",
+    wrap(async (req, res) => {
+      const version = z.number().int().parse(req.body.version);
+      res.json(
+        await serial(async (tx) => {
+          const before = await record(
+            req,
+            module,
+            String(req.params.id),
+            "edit",
+            tx,
+          );
+          const data: any = schema.partial().parse(req.body);
+          if (
+            module === "budget" &&
+            ((data.approvedPaise !== undefined &&
+              data.approvedPaise !== before.approvedPaise) ||
+              data.status === "Approved")
+          )
+            requireAccess(req, "budget", "approve");
+          if (
+            module === "tasks" &&
+            ["assigned", "own"].includes(
+              String(scope(req.access!, module, "edit")),
+            )
+          ) {
+            if (
+              Object.keys(data).some(
+                (k) => !["status", "nextAction", "blocker"].includes(k),
+              )
+            )
+              fail("You may only update task progress", 403);
+          }
+          if (
+            module === "departments" &&
+            scope(req.access!, module, "edit") === "department" &&
+            ("leadUserId" in data || "leadName" in data)
+          )
+            fail("Only administrators may change leads", 403);
+          if (
+            module === "budget" &&
+            before.derivedFrom &&
+            "projectedPaise" in data
+          )
+            fail(
+              "This amount is derived; edit the prize awards or inventory instead",
+            );
+          if (
+            module === "sponsors" &&
+            before.opportunities.length &&
+            ["requestedPaise", "committedPaise"].some(
+              (k) => k in data && data[k] !== before[k],
+            )
+          )
+            fail("Amounts are derived from opportunities");
+          if (
+            module === "sponsors" &&
+            data.contributionType === "In-kind" &&
+            before.payments.some((p: any) => p.amountPaise > 0)
+          )
+            fail("A sponsor with cash receipts cannot be changed to in-kind");
+          if (module === "expenses" && before.status !== "Draft")
+            fail("Submitted expenses cannot be overwritten");
+          await relations(req, module, data, tx);
+          if (
+            module === "approvals" &&
+            ("proposal" in data || "title" in data)
+          ) {
+            data.status = "Pending";
+            data.decisionDate = null;
+          }
+          if (module === "tasks") {
+            data.deadline = deadline(
+              { ...before, ...data },
+              await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
+            );
+            if (data.status)
+              data.completedAt =
+                data.status === "Completed" ? new Date() : null;
+          }
+          const updated = await tx[model].updateMany({
+            where: { id: before.id, version },
+            data: { ...data, version: { increment: 1 } },
+          });
+          if (!updated.count)
+            fail("Record changed. Refresh and try again.", 409);
+          const after = await tx[model].findUnique({
+            where: { id: before.id },
+          });
+          if (["prizes", "inventory"].includes(module))
+            await syncPlanningBudget(tx, req.eventId!);
+          await audit(tx, req, "updated", module, before.id, before, after);
+          return after;
+        }),
+      );
+    }),
+  );
+  router.delete(
+    "/" + module + "/:id",
+    wrap(async (req, res) => {
+      res.json(
+        await serial(async (tx) => {
+          const before = await record(
+            req,
+            module,
+            String(req.params.id),
+            "archive",
+            tx,
+          );
+          if (
+            ["budget", "expenses", "sponsors", "inventory", "funding"].includes(
+              module,
+            )
+          )
+            fail(
+              "Financial and inventory history must be retained; use workflow status changes",
+            );
+          if (
+            module === "departments" &&
+            (await tx.volunteerAssignment.count({
+              where: { departmentId: before.id, active: true },
+            }))
+          )
+            fail("Reassign volunteers before archiving");
+          const after = await tx[model].update({
+            where: { id: before.id },
+            data: { archived: true, version: { increment: 1 } },
+          });
+          if (module === "prizes") await syncPlanningBudget(tx, req.eventId!);
+          if (module === "volunteers")
+            await tx.volunteerAssignment.updateMany({
+              where: { volunteerId: before.id },
+              data: { active: false },
+            });
+          await audit(tx, req, "archived", module, before.id, before, after);
+          return after;
+        }),
+      );
+    }),
+  );
+}
+app.use("/api", (req, res) =>
+  res.status(404).json({ error: "Endpoint not found" }),
+);
+if (process.env.NODE_ENV === "production") {
+  app.use(express.static(path.resolve("dist/web"), { index: "index.html" }));
+  app.get("*", (_req, res) =>
+    res.sendFile(path.resolve("dist/web/index.html")),
+  );
+}
+app.use((err: any, req: AuthRequest, res: Response, _next: NextFunction) => {
+  const status =
+    err instanceof z.ZodError
+      ? 400
+      : err.status ||
+        (err.code === "LIMIT_FILE_SIZE"
+          ? 413
+          : err.name === "MulterError"
+            ? 400
+            : undefined) ||
+        (err.code === "P2002" || err.code === "P2034"
+          ? 409
+          : err.code === "P2025"
+            ? 404
+            : 500);
+  console.error(
+    JSON.stringify({
+      requestId: req.requestId,
+      status,
+      code: err.code || err.name,
+    }),
+  );
+  res
+    .status(status)
+    .json({
+      error:
+        err instanceof z.ZodError
+          ? err.issues
+              .map((i) => `${i.path.join(".")}: ${i.message}`)
+              .join("; ")
+          : status === 500
+            ? "Unexpected server error"
+            : status === 409
+              ? "Conflict: refresh and try again"
+              : err.message,
+      requestId: req.requestId,
+    });
+});
