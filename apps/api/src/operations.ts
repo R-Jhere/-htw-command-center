@@ -82,11 +82,13 @@ export function registerOperations(router: Router, c: any) {
       requireAccess(req, "users", "manage");
       const data = z
         .object({
-          name: z.string().min(1).max(100),
+          name: z.string().trim().min(1).max(100),
           permissions: z.array(permissionSchema).min(1),
           version: z.number().int(),
         })
         .parse(req.body);
+      if ((roles as readonly string[]).includes(data.name))
+        fail("Use a distinct custom-role name");
       res.json(
         await serial(async (tx: any) => {
           const before = await tx.accessRole.findFirstOrThrow({
@@ -177,6 +179,8 @@ export function registerOperations(router: Router, c: any) {
   router.delete(
     "/tasks/:id/dependencies/:dependsOnId",
     wrap(async (req: any, res: any) => {
+      if (["assigned", "own"].includes(String(scope(req.access, "tasks", "edit"))))
+        fail("You may only update task progress", 403);
       await serial(async (tx: any) => {
         const task = await record(req, "tasks", req.params.id, "edit", tx);
         await tx.taskDependency.delete({
@@ -713,7 +717,7 @@ export function registerOperations(router: Router, c: any) {
   router.get(
     "/imports",
     wrap(async (req: any, res: any) => {
-      requireAccess(req, "users", "manage");
+      requireAccess(req, "imports", "view");
       res.json({
         items: await db.importBatch.findMany({
           where: {
@@ -735,14 +739,14 @@ export function registerOperations(router: Router, c: any) {
   router.post(
     "/imports/preview",
     wrap(async (req: any, res: any) => {
-      requireAccess(req, "users", "manage");
+      requireAccess(req, "imports", "manage");
       res.json(await previewImport(req.body, req.eventId));
     }),
   );
   router.post(
     "/imports/confirm",
     wrap(async (req: any, res: any) => {
-      requireAccess(req, "users", "manage");
+      requireAccess(req, "imports", "manage");
       const input = z
         .object({
           snapshot: z.any(),
@@ -763,14 +767,14 @@ export function registerOperations(router: Router, c: any) {
   router.get(
     "/imports/:id/rollback-preview",
     wrap(async (req: any, res: any) => {
-      requireAccess(req, "users", "manage");
+      requireAccess(req, "imports", "view");
       res.json(await rollbackPreview(req.params.id, req.eventId));
     }),
   );
   router.post(
     "/imports/:id/rollback",
     wrap(async (req: any, res: any) => {
-      requireAccess(req, "users", "manage");
+      requireAccess(req, "imports", "manage");
       z.literal(true).parse(req.body.confirm);
       res.json(await rollbackImport(req.params.id, req.eventId, req.user.id));
     }),

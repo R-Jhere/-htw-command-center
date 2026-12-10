@@ -326,6 +326,234 @@ describe.skipIf(!enabled)(
         (await admin.get(base() + "/documents/" + upload.body.id + "/download"))
           .status,
       ).toBe(200);
+      expect(
+        (
+          await volunteer
+            .post(base() + "/documents")
+            .set("Origin", origin)
+            .set("X-CSRF-Token", volunteerCsrf)
+            .field("category", "Invoices")
+            .attach("file", Buffer.alloc(11 * 1024 * 1024, 0x25), {
+              filename: "oversized.pdf",
+              contentType: "application/pdf",
+            })
+        ).status,
+      ).toBe(403);
+    });
+    it("enforces assignee, dependency, import, and volunteer contact protections", async () => {
+      expect((await volunteer.get(base() + "/assignees")).status).toBe(403);
+      expect(
+        (
+          await volunteer
+            .post(base() + "/tasks/" + ownTaskId + "/dependencies")
+            .set("Origin", origin)
+            .set("X-CSRF-Token", volunteerCsrf)
+            .send({ dependsOnId: taskId })
+        ).status,
+      ).toBe(403);
+
+      const vRes = await lead
+        .post(base() + "/volunteers")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", leadCsrf)
+        .send({
+          name: "Contact protected volunteer",
+          email: "private-volunteer@example.invalid",
+          phone: "9876543210",
+          status: "Active",
+          briefingStatus: "Not briefed",
+          checkInStatus: "Not checked in",
+          departmentId,
+        });
+      expect(vRes.status).toBe(201);
+
+      const viewerHash = await bcrypt.hash(password, 4);
+      const viewerUser = await db.user.create({
+        data: {
+          name: "Read-only volunteer viewer",
+          email: randomUUID() + "@example.invalid",
+          passwordHash: viewerHash,
+          memberships: {
+            create: {
+              eventId,
+              roles: ["Viewer"],
+              departmentIds: [],
+              overrides: [
+                { module: "volunteers", action: "view", scope: "all", effect: "allow" },
+                { module: "volunteers", action: "export", scope: "all", effect: "allow" },
+              ],
+            },
+          },
+        },
+      });
+      const viewerAgent = request.agent(app);
+      const vLogin = await viewerAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: viewerUser.email, password });
+      expect(vLogin.status).toBe(200);
+
+      const listForViewer = await viewerAgent.get(base() + "/volunteers");
+      expect(listForViewer.status).toBe(200);
+      const viewerRecord = listForViewer.body.items.find(
+        (v: any) => v.id === vRes.body.id,
+      );
+      expect(viewerRecord.name).toBe("Contact protected volunteer");
+      expect(viewerRecord.email).toBeNull();
+      expect(viewerRecord.phone).toBeNull();
+
+      const csvForViewer = await viewerAgent.get(base() + "/volunteers/export");
+      expect(csvForViewer.status).toBe(200);
+      expect(csvForViewer.text).not.toContain("private-volunteer@example.invalid");
+      expect(csvForViewer.text).not.toContain("9876543210");
+
+      const listForLead = await lead.get(base() + "/volunteers");
+      expect(
+        listForLead.body.items.find((v: any) => v.id === vRes.body.id).email,
+      ).toBe("private-volunteer@example.invalid");
+
+      const eventAdminUser = await db.user.create({
+        data: {
+          name: "Delegated Admin",
+          email: randomUUID() + "@example.invalid",
+          passwordHash: viewerHash,
+          memberships: {
+            create: { eventId, roles: ["Admin"], departmentIds: [] },
+          },
+        },
+      });
+      const eventAdmin = request.agent(app);
+      const aLogin = await eventAdmin
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: eventAdminUser.email, password });
+      expect(aLogin.status).toBe(200);
+      const aCsrf = aLogin.body.csrfToken;
+
+      expect((await eventAdmin.get(base() + "/imports")).status).toBe(403);
+      expect(
+        (
+          await eventAdmin
+            .post(base() + "/imports/preview")
+            .set("Origin", origin)
+            .set("X-CSRF-Token", aCsrf)
+            .send({})
+        ).status,
+      ).toBe(403);
+      expect((await eventAdmin.get(base() + "/permissions")).status).toBe(403);
+      expect((await eventAdmin.get(base() + "/invitations")).status).toBe(403);
+    });
+    it("manages custom roles, preserves customRoleIds on omitted PATCH, and revokes invitations", async () => {
+      const badRole = await admin
+        .post(base() + "/permissions")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Admin",
+          permissions: [{ module: "budget", action: "view", scope: "all" }],
+        });
+      expect(badRole.status).toBe(400);
+
+      const customRole = await admin
+        .post(base() + "/permissions")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Logistics Liaison",
+          permissions: [{ module: "inventory", action: "view", scope: "all" }],
+        });
+      expect(customRole.status).toBe(201);
+
+      const targetHash = await bcrypt.hash(password, 4);
+      const targetUser = await db.user.create({
+        data: {
+          name: "Custom Role Member",
+          email: randomUUID() + "@example.invalid",
+          passwordHash: targetHash,
+          memberships: {
+            create: {
+              eventId,
+              roles: ["Department Lead"],
+              customRoleIds: [customRole.body.id],
+              departmentIds: [departmentId],
+              overrides: [
+                { module: "sponsors", action: "view", scope: "all", effect: "allow" },
+              ],
+            },
+          },
+        },
+      });
+
+      const preservePatch = await admin
+        .patch(base() + "/users/" + targetUser.id)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          roles: ["Department Lead"],
+          departmentIds: [departmentId],
+          status: "Active",
+        });
+      expect(preservePatch.status).toBe(200);
+
+      const afterPreserve = await db.membership.findUniqueOrThrow({
+        where: { eventId_userId: { eventId, userId: targetUser.id } },
+      });
+      expect(afterPreserve.customRoleIds).toEqual([customRole.body.id]);
+      expect(afterPreserve.overrides).toEqual([
+        { module: "sponsors", action: "view", scope: "all", effect: "allow" },
+      ]);
+
+      const clearCustomPatch = await admin
+        .patch(base() + "/users/" + targetUser.id)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          roles: ["Department Lead"],
+          customRoleIds: [],
+          departmentIds: [departmentId],
+          status: "Active",
+          overrides: [],
+        });
+      expect(clearCustomPatch.status).toBe(200);
+      const afterClear = await db.membership.findUniqueOrThrow({
+        where: { eventId_userId: { eventId, userId: targetUser.id } },
+      });
+      expect(afterClear.customRoleIds).toEqual([]);
+
+      const inv = await admin
+        .post(base() + "/invitations")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          email: randomUUID() + "@example.invalid",
+          name: "Revocable invite",
+          roles: [],
+          customRoleIds: [customRole.body.id],
+          departmentIds: [],
+        });
+      expect(inv.status).toBe(201);
+      const invToken = new URL(inv.body.url).searchParams.get("invite");
+
+      const listInv = await admin.get(base() + "/invitations");
+      expect(listInv.status).toBe(200);
+      const createdInv = listInv.body.items.find(
+        (i: any) => i.name === "Revocable invite",
+      );
+      expect(createdInv).toBeTruthy();
+      expect(createdInv.tokenHash).toBeUndefined();
+
+      const revoked = await admin
+        .post(base() + "/invitations/" + createdInv.id + "/revoke")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({});
+      expect(revoked.status).toBe(200);
+
+      const acceptRevoked = await request(app)
+        .post("/api/v1/invitations/accept")
+        .set("Origin", origin)
+        .send({ token: invToken, password });
+      expect(acceptRevoked.status).toBe(400);
     });
     it("supports one-time invitations, account activation and session revocation", async () => {
       const invitation = await admin

@@ -2451,3 +2451,45 @@ th {
 .schedule-detail {
   margin-top: 20px;
 }
+.badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.rule-builder {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  gap: 10px;
+  align-items: end;
+}
+.rule-builder label {
+  margin-bottom: 0;
+}
+.rule-builder select {
+  margin-top: 5px;
+}
+.rule-list {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rule-empty {
+  margin: 12px 0 0;
+  font-size: 12px;
+}
+@media (max-width: 720px) {
+  .rule-builder {
+    grid-template-columns: 1fr 1fr;
+  }
+  .rule-builder button {
+    grid-column: span 2;
+  }
+}

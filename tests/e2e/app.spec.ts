@@ -129,6 +129,66 @@ test("supports account invitation and one-time activation", async ({
   ).toBeVisible();
   await ctx.close();
 });
+test("manages custom roles, preserves them on user edit, and revokes invitations", async ({
+  page,
+}) => {
+  await page
+    .getByRole("button", { name: "Users & Permissions", exact: true })
+    .click();
+
+  await page.getByRole("button", { name: /Custom Roles/ }).click();
+  await page.getByRole("button", { name: "Create custom role" }).click();
+  const roleDialog = page.getByRole("dialog");
+  await roleDialog.getByLabel("Role name").fill("Hospitality Lead");
+  await roleDialog.getByLabel("Role permissions module").selectOption("budget");
+  await roleDialog.getByLabel("Role permissions action").selectOption("view");
+  await roleDialog.getByRole("button", { name: "Add rule" }).click();
+  await roleDialog.getByRole("button", { name: "Create role" }).click();
+  await expect(roleDialog).not.toBeVisible();
+  await expect(page.getByText("Hospitality Lead")).toBeVisible();
+
+  await page.getByRole("button", { name: /Members/ }).click();
+  const memberRow = page.locator("tr", { hasText: "Invited test lead" });
+  await memberRow.getByRole("button", { name: "Manage" }).click();
+  const memberDialog = page.getByRole("dialog");
+  await memberDialog.getByLabel("Hospitality Lead", { exact: true }).check();
+  await memberDialog
+    .getByLabel("Permission overrides module")
+    .selectOption("sponsors");
+  await memberDialog
+    .getByLabel("Permission overrides action")
+    .selectOption("view");
+  await memberDialog.getByRole("button", { name: "Add rule" }).click();
+  await memberDialog.getByRole("button", { name: "Save access" }).click();
+  await expect(memberDialog).not.toBeVisible();
+  await expect(memberRow.getByText("Hospitality Lead")).toBeVisible();
+  await expect(memberRow.getByText("1 override")).toBeVisible();
+
+  await memberRow.getByRole("button", { name: "Manage" }).click();
+  const reopenDialog = page.getByRole("dialog");
+  await expect(
+    reopenDialog.getByLabel("Hospitality Lead", { exact: true }),
+  ).toBeChecked();
+  await reopenDialog.getByRole("button", { name: "Save access" }).click();
+  await expect(reopenDialog).not.toBeVisible();
+  await expect(memberRow.getByText("Hospitality Lead")).toBeVisible();
+
+  await page.getByRole("button", { name: "Invite user" }).click();
+  const invDialog = page.getByRole("dialog");
+  const revEmail = `revoke-${Date.now()}@example.invalid`;
+  await invDialog.getByLabel("Name", { exact: true }).fill("Pending Teammate");
+  await invDialog.getByLabel("Email", { exact: true }).fill(revEmail);
+  await invDialog.getByLabel("Hospitality Lead", { exact: true }).check();
+  await invDialog.getByRole("button", { name: "Create invitation" }).click();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  await page.getByRole("button", { name: /Invitations/ }).click();
+  const row = page.locator("tr", { hasText: revEmail });
+  await expect(row).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await row.getByRole("button", { name: "Revoke" }).click();
+  await expect(row.getByText("Expired / Revoked")).toBeVisible();
+});
 test("mobile navigation is usable without page overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(

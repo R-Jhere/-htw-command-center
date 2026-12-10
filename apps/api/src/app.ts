@@ -35,6 +35,7 @@ import {
   csv,
   roles,
   date,
+  type Access,
 } from "../../../packages/shared/domain";
 import { syncPlanningBudget, syncSponsor, allRecords } from "./services";
 import { registerOperations } from "./operations";
@@ -88,6 +89,27 @@ const requireAccess = (req: AuthRequest, module: string, action: string) => {
   const value = scope(req.access!, module, action);
   if (!value) fail("Permission denied", 403);
   return value;
+};
+const authorize =
+  (module: string, action: string): RequestHandler =>
+  (req: AuthRequest, _res, next) => {
+    try {
+      requireAccess(req, module, action);
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+const sanitizeRecord = (req: AuthRequest, module: string, item: any) => {
+  if (module === "documents") return { ...item, storageKey: undefined };
+  if (
+    module === "volunteers" &&
+    !scope(req.access!, "volunteers", "edit") &&
+    item.userId !== req.user?.id
+  ) {
+    return { ...item, email: null, phone: null };
+  }
+  return item;
 };
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -445,11 +467,13 @@ router.get(
       "approvals",
       "funding",
     ])
-      if (scope(req.access!, module, "view"))
-        result[module] = await (db as any)[models[module]].findMany({
+      if (scope(req.access!, module, "view")) {
+        const rows = await (db as any)[models[module]].findMany({
           where: filter(req, module),
           include: includes[module],
         });
+        result[module] = rows.map((r: any) => sanitizeRecord(req, module, r));
+      }
     if (result.tasks) result.taskProgress = progress(result.tasks);
     if (result.budget) {
       result.financial = {
@@ -534,7 +558,7 @@ router.get(
   wrap(async (req, res) => {
     if (
       !["tasks", "departments", "volunteers", "sponsors"].some((m) =>
-        scope(req.access!, m, "edit"),
+        ["all", "department"].includes(String(scope(req.access!, m, "edit"))),
       )
     )
       fail("Permission denied", 403);
@@ -644,15 +668,14 @@ router.patch(
     const data = z
       .object({
         roles: z.array(z.enum(roles)),
-        customRoleIds: z.array(z.string()).default([]),
+        customRoleIds: z.array(z.string()).optional(),
         departmentIds: z.array(z.string()),
         status: z.enum(["Active", "Suspended"]),
-        overrides: z.array(permissionSchema).default([]),
+        overrides: z.array(permissionSchema).optional(),
       })
       .parse(req.body);
-    if (!data.roles.length && !data.customRoleIds.length)
-      fail("Assign at least one role");
     if (
+      data.customRoleIds &&
       (await db.accessRole.count({
         where: { id: { in: data.customRoleIds }, eventId: req.eventId },
       })) !== data.customRoleIds.length
@@ -675,13 +698,18 @@ router.patch(
           },
         },
       });
+      const customRoleIds = data.customRoleIds ?? before.customRoleIds;
+      const overrides =
+        data.overrides ?? (before.overrides as NonNullable<Access["overrides"]>);
+      if (!data.roles.length && !customRoleIds.length)
+        fail("Assign at least one role");
       await tx.membership.update({
         where: { id: before.id },
         data: {
           roles: data.roles,
-          customRoleIds: data.customRoleIds,
+          customRoleIds,
           departmentIds: data.departmentIds,
-          overrides: data.overrides,
+          overrides,
         },
       });
       await tx.user.update({
@@ -696,7 +724,7 @@ router.patch(
         "users",
         before.userId,
         before,
-        data,
+        { ...data, customRoleIds, overrides },
       );
     });
     res.json({ ok: true });
@@ -926,6 +954,8 @@ router.post(
 router.post(
   "/tasks/:id/dependencies",
   wrap(async (req, res) => {
+    if (["assigned", "own"].includes(String(scope(req.access!, "tasks", "edit"))))
+      fail("You may only update task progress", 403);
     const dependsOnId = z.string().parse(req.body.dependsOnId);
     res.json(
       await serial(async (tx) => {
@@ -1117,9 +1147,9 @@ const upload = multer({
 });
 router.post(
   "/documents",
+  authorize("documents", "create"),
   upload.single("file"),
   wrap(async (req, res) => {
-    requireAccess(req, "documents", "create");
     if (!req.file) fail("Choose a file");
     const file = req.file!;
     const signatures: Record<string, (b: Buffer) => boolean> = {
@@ -1426,9 +1456,7 @@ for (const [module, model] of Object.entries(models)) {
         (db as any)[model].count({ where }),
       ]);
       res.json({
-        items: items.map((i: any) =>
-          module === "documents" ? { ...i, storageKey: undefined } : i,
-        ),
+        items: items.map((i: any) => sanitizeRecord(req, module, i)),
         total,
         page,
         limit,
@@ -1443,7 +1471,18 @@ for (const [module, model] of Object.entries(models)) {
       res
         .type("text/csv")
         .attachment(module + ".csv")
-        .send(csv(items.map(({ storageKey, ...i }: any) => i)));
+        .send(
+          csv(
+            items.map((i: any) => {
+              const { storageKey: _storageKey, ...rest } = sanitizeRecord(
+                req,
+                module,
+                i,
+              );
+              return rest;
+            }),
+          ),
+        );
     }),
   );
   if (module === "documents") continue;

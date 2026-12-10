@@ -1,48 +1,18 @@
-import React, { useState, useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { KeyRound, LogOut, Plus, ShieldCheck, X } from "lucide-react";
 import {
-  LayoutDashboard,
-  Zap,
-  Settings2,
-  Users,
-  UserRound,
-  CheckSquare,
-  CalendarDays,
-  Handshake,
-  Wallet,
-  Package,
-  Trophy,
-  ShieldCheck,
-  FolderOpen,
-  BarChart3,
-  KeyRound,
-  History,
-  LogOut,
-  Plus,
-  Search,
-  X,
-  Menu,
-  ArrowUpRight,
-  ChevronRight,
-  CircleHelp,
-  Snowflake,
-  Check,
-  Download,
-  Bell,
-  Command,
-  AlertTriangle,
-} from "lucide-react";
-import {
-  scope,
   roles,
-  phases,
-  taskStatuses,
-  inventoryTotals,
-  progress,
+  permissionModules,
+  permissionActions,
+  permissionScopes,
+  permissionSchema,
+  type Permission,
 } from "../../../../packages/shared/domain";
-import { api, apiAll, qc, money, shortDate, today } from "../lib/api";
+import { api, apiAll, qc } from "../lib/api";
 import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
 import { PanelTitle } from "./Dashboard";
+
 export function Profile({ user }: { user: any }) {
   const [error, setError] = useState("");
   const logout = async (all = false) => {
@@ -77,6 +47,513 @@ export function Profile({ user }: { user: any }) {
     </section>
   );
 }
+
+function validScopesFor(module: string, action: string, effect: "allow" | "deny") {
+  return permissionScopes.filter(
+    (scope) =>
+      permissionSchema.safeParse({ module, action, scope, effect }).success,
+  );
+}
+
+function PermissionEditor({
+  legend,
+  items,
+  onChange,
+  emptyText,
+}: {
+  legend: string;
+  items: Permission[];
+  onChange: (next: Permission[]) => void;
+  emptyText: string;
+}) {
+  const [module, setModule] = useState<string>(permissionModules[0]);
+  const [action, setAction] = useState<string>(permissionActions[0]);
+  const [scope, setScope] = useState<string>("all");
+  const [effect, setEffect] = useState<"allow" | "deny">("allow");
+  const [ruleError, setRuleError] = useState("");
+
+  const availableScopes = validScopesFor(module, action, effect);
+  const effectiveScope = availableScopes.includes(scope as any)
+    ? scope
+    : availableScopes[0] || "all";
+
+  const addRule = () => {
+    setRuleError("");
+    const parsed = permissionSchema.safeParse({
+      module,
+      action,
+      scope: effectiveScope,
+      effect,
+    });
+    if (!parsed.success) {
+      setRuleError(parsed.error.issues[0]?.message || "Invalid rule");
+      return;
+    }
+    const duplicate = items.some(
+      (r) =>
+        r.module === parsed.data.module &&
+        r.action === parsed.data.action &&
+        (r.scope || "all") === parsed.data.scope &&
+        (r.effect || "allow") === parsed.data.effect,
+    );
+    if (duplicate) {
+      setRuleError("This permission rule is already in the list.");
+      return;
+    }
+    onChange([...items, parsed.data]);
+  };
+
+  return (
+    <fieldset>
+      <legend>{legend}</legend>
+      <div className="rule-builder">
+        <label>
+          Module
+          <select
+            aria-label={`${legend} module`}
+            value={module}
+            onChange={(e) => {
+              const nextModule = e.target.value;
+              setModule(nextModule);
+              const nextScopes = validScopesFor(nextModule, action, effect);
+              if (!nextScopes.includes(scope as any)) {
+                setScope(nextScopes[0] || "all");
+              }
+            }}
+          >
+            {permissionModules.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Action
+          <select
+            aria-label={`${legend} action`}
+            value={action}
+            onChange={(e) => setAction(e.target.value)}
+          >
+            {permissionActions.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Scope
+          <select
+            aria-label={`${legend} scope`}
+            value={effectiveScope}
+            onChange={(e) => setScope(e.target.value)}
+          >
+            {availableScopes.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Effect
+          <select
+            aria-label={`${legend} effect`}
+            value={effect}
+            onChange={(e) => setEffect(e.target.value as "allow" | "deny")}
+          >
+            <option value="allow">allow</option>
+            <option value="deny">deny</option>
+          </select>
+        </label>
+        <button type="button" onClick={addRule}>
+          <Plus size={15} />
+          Add rule
+        </button>
+      </div>
+      <ErrorBox error={ruleError} />
+      {items.length ? (
+        <div className="rule-list">
+          {items.map((rule, index) => {
+            const ruleEffect = rule.effect || "allow";
+            const ruleScope = rule.scope || "all";
+            return (
+              <div
+                className="rule-row"
+                key={`${rule.module}-${rule.action}-${ruleScope}-${ruleEffect}-${index}`}
+              >
+                <div className="badge-group">
+                  <Badge>
+                    {rule.module}:{rule.action}
+                  </Badge>
+                  <span className="badge neutral">{ruleScope}</span>
+                  <span
+                    className={
+                      "badge " + (ruleEffect === "deny" ? "pink" : "green")
+                    }
+                  >
+                    {ruleEffect}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={`Remove ${rule.module} ${rule.action} rule`}
+                  onClick={() =>
+                    onChange(items.filter((_, idx) => idx !== index))
+                  }
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="muted rule-empty">{emptyText}</p>
+      )}
+    </fieldset>
+  );
+}
+
+function toggleValue(list: string[], value: string) {
+  return list.includes(value)
+    ? list.filter((item) => item !== value)
+    : [...list, value];
+}
+
+function MemberModal({
+  eventId,
+  editing,
+  customRoles,
+  departments,
+  close,
+  onInviteLink,
+  notify,
+}: {
+  eventId: string;
+  editing: any | null;
+  customRoles: any[];
+  departments: any[];
+  close: () => void;
+  onInviteLink: (url: string) => void;
+  notify: (s: string) => void;
+}) {
+  const [name, setName] = useState<string>(editing?.user.name || "");
+  const [email, setEmail] = useState<string>(editing?.user.email || "");
+  const [selectedRoles, setSelectedRoles] = useState<string[]>(
+    editing?.roles || [],
+  );
+  const [selectedCustomRoles, setSelectedCustomRoles] = useState<string[]>(
+    editing?.customRoleIds || [],
+  );
+  const [selectedDepartments, setSelectedDepartments] = useState<string[]>(
+    editing?.departmentIds || [],
+  );
+  const [status, setStatus] = useState<string>(
+    editing?.user.status || "Active",
+  );
+  const [overrides, setOverrides] = useState<Permission[]>(
+    Array.isArray(editing?.overrides) ? editing.overrides : [],
+  );
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!selectedRoles.length && !selectedCustomRoles.length) {
+      setError("Assign at least one built-in or custom role.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (editing) {
+        await api(`/events/${eventId}/users/${editing.userId}`, "PATCH", {
+          roles: selectedRoles,
+          customRoleIds: selectedCustomRoles,
+          departmentIds: selectedDepartments,
+          status,
+          overrides,
+        });
+        notify("Permissions updated; sessions revoked");
+      } else {
+        const result = await api(`/events/${eventId}/invitations`, "POST", {
+          name,
+          email,
+          roles: selectedRoles,
+          customRoleIds: selectedCustomRoles,
+          departmentIds: selectedDepartments,
+        });
+        onInviteLink(result.url);
+        notify("Invitation created");
+      }
+      close();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={editing ? "Manage access" : "Invite a teammate"}
+      close={close}
+    >
+      <form onSubmit={submit}>
+        <label>
+          Name
+          <input
+            name="name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            required
+            readOnly={!!editing}
+          />
+        </label>
+        <label>
+          Email
+          <input
+            name="email"
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            required
+            readOnly={!!editing}
+          />
+        </label>
+        <fieldset>
+          <legend>Built-in roles</legend>
+          <div className="checkbox-grid">
+            {roles.map((role) => (
+              <label key={role}>
+                <input
+                  type="checkbox"
+                  name="roles"
+                  value={role}
+                  checked={selectedRoles.includes(role)}
+                  onChange={() =>
+                    setSelectedRoles((curr) => toggleValue(curr, role))
+                  }
+                />
+                {role}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Custom roles</legend>
+          {customRoles.length ? (
+            <div className="checkbox-grid">
+              {customRoles.map((role) => (
+                <label key={role.id}>
+                  <input
+                    type="checkbox"
+                    name="customRoleIds"
+                    value={role.id}
+                    checked={selectedCustomRoles.includes(role.id)}
+                    onChange={() =>
+                      setSelectedCustomRoles((curr) =>
+                        toggleValue(curr, role.id),
+                      )
+                    }
+                  />
+                  {role.name}
+                </label>
+              ))}
+            </div>
+          ) : (
+            <p className="muted rule-empty">
+              No custom roles created yet. You can create one in the Custom
+              Roles tab.
+            </p>
+          )}
+        </fieldset>
+        <fieldset>
+          <legend>Assigned departments</legend>
+          {departments.length ? (
+            <div className="checkbox-grid">
+              {departments.map((d: any) => (
+                <label key={d.id}>
+                  <input
+                    type="checkbox"
+                    name="departments"
+                    value={d.id}
+                    checked={selectedDepartments.includes(d.id)}
+                    onChange={() =>
+                      setSelectedDepartments((curr) => toggleValue(curr, d.id))
+                    }
+                  />
+                  {d.name}
+                </label>
+              ))}
+            </div>
+          ) : (
+            <p className="muted rule-empty">No departments available yet.</p>
+          )}
+        </fieldset>
+        {editing && (
+          <>
+            <label>
+              Account status
+              <select
+                name="status"
+                value={status}
+                onChange={(e) => setStatus(e.target.value)}
+              >
+                <option value="Active">Active</option>
+                <option value="Suspended">Suspended</option>
+              </select>
+            </label>
+            <PermissionEditor
+              legend="Permission overrides"
+              items={overrides}
+              onChange={setOverrides}
+              emptyText="No per-user overrides configured. Explicit deny overrides always win."
+            />
+          </>
+        )}
+        <ErrorBox error={error} />
+        <div className="form-actions">
+          {editing && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setError("");
+                setBusy(true);
+                try {
+                  const result = await api(
+                    `/events/${eventId}/invitations`,
+                    "POST",
+                    {
+                      email: editing.user.email,
+                      name: editing.user.name,
+                      roles: editing.roles,
+                      customRoleIds: editing.customRoleIds || [],
+                      departmentIds: editing.departmentIds || [],
+                      kind: "recovery",
+                    },
+                  );
+                  onInviteLink(result.url);
+                  notify("Recovery link created");
+                  close();
+                } catch (err) {
+                  setError((err as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Create recovery link
+            </button>
+          )}
+          <button className="primary" disabled={busy}>
+            {busy ? "Saving…" : editing ? "Save access" : "Create invitation"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function CustomRoleModal({
+  eventId,
+  role,
+  close,
+  notify,
+}: {
+  eventId: string;
+  role: any | null;
+  close: () => void;
+  notify: (s: string) => void;
+}) {
+  const [name, setName] = useState<string>(role?.name || "");
+  const [permissions, setPermissions] = useState<Permission[]>(
+    Array.isArray(role?.permissions) ? role.permissions : [],
+  );
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError("Enter a custom role name.");
+      return;
+    }
+    if ((roles as readonly string[]).includes(trimmed)) {
+      setError("Use a distinct name from the built-in roles.");
+      return;
+    }
+    if (!permissions.length) {
+      setError("Add at least one permission rule.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (role) {
+        await api(`/events/${eventId}/permissions/${role.id}`, "PATCH", {
+          name: trimmed,
+          permissions,
+          version: role.version,
+        });
+        notify("Custom role updated; affected sessions revoked");
+      } else {
+        await api(`/events/${eventId}/permissions`, "POST", {
+          name: trimmed,
+          permissions,
+        });
+        notify("Custom role created");
+      }
+      close();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={role ? "Edit custom role" : "Create custom role"}
+      close={close}
+    >
+      <form onSubmit={submit}>
+        <label>
+          Role name
+          <input
+            name="name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. Hospitality Coordinator"
+            maxLength={100}
+            required
+          />
+        </label>
+        <PermissionEditor
+          legend="Role permissions"
+          items={permissions}
+          onChange={setPermissions}
+          emptyText="Add module and action rules below. At least one rule is required."
+        />
+        <ErrorBox error={error} />
+        <div className="form-actions">
+          <button type="button" onClick={close}>
+            Cancel
+          </button>
+          <button className="primary" disabled={busy}>
+            {busy ? "Saving…" : role ? "Save role" : "Create role"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 export function UserManagement({
   eventId,
   notify,
@@ -84,18 +561,47 @@ export function UserManagement({
   eventId: string;
   notify: (s: string) => void;
 }) {
-  const q = useQuery({
+  const [tab, setTab] = useState<"members" | "roles" | "invitations">("members");
+  const membersQuery = useQuery({
     queryKey: ["event", eventId, "users"],
     queryFn: () => api(`/events/${eventId}/users`),
   });
-  const departments = useQuery({
+  const rolesQuery = useQuery({
+    queryKey: ["event", eventId, "permissions"],
+    queryFn: () => api(`/events/${eventId}/permissions`),
+  });
+  const invitationsQuery = useQuery({
+    queryKey: ["event", eventId, "invitations"],
+    queryFn: () => api(`/events/${eventId}/invitations`),
+  });
+  const departmentsQuery = useQuery({
     queryKey: ["event", eventId, "userDepartments"],
     queryFn: () => apiAll(`/events/${eventId}/departments`),
   });
-  const [editing, setEditing] = useState<any>(undefined),
-    [link, setLink] = useState(""),
-    [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
+
+  const [editing, setEditing] = useState<any>(undefined);
+  const [roleEditor, setRoleEditor] = useState<any>(undefined);
+  const [link, setLink] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [revokingId, setRevokingId] = useState("");
+
+  const customRoles = rolesQuery.data?.items || [];
+  const customRoleMap = new Map<string, string>(
+    customRoles.map((r: any) => [r.id, r.name]),
+  );
+  const departments = departmentsQuery.data?.items || [];
+  const departmentMap = new Map<string, string>(
+    departments.map((d: any) => [d.id, d.name]),
+  );
+
+  const formatRoleLabels = (m: { roles?: string[]; customRoleIds?: string[] }) => {
+    const builtIn = m.roles || [];
+    const custom = (m.customRoleIds || []).map(
+      (id) => customRoleMap.get(id) || id,
+    );
+    return [...builtIn, ...custom];
+  };
+
   return (
     <>
       <div className="notice">
@@ -103,196 +609,314 @@ export function UserManagement({
         Invitation links expire after 48 hours and work once. Share them
         privately. Email delivery is not configured.
       </div>
-      <section className="panel">
-        <PanelTitle
-          title="Event members"
-          action="Invite user"
-          onClick={() => setEditing(null)}
-        />
-        <ErrorBox error={q.error} />
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Email</th>
-                <th>Roles</th>
-                <th>Status</th>
-                <th>Access</th>
-              </tr>
-            </thead>
-            <tbody>
-              {q.data?.items.map((m: any) => (
-                <tr key={m.id}>
-                  <td>{m.user.name}</td>
-                  <td>{m.user.email}</td>
-                  <td>{m.roles.join(", ")}</td>
-                  <td>
-                    <Badge>{m.user.status}</Badge>
-                  </td>
-                  <td>
-                    <button onClick={() => setEditing(m)}>Manage</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-      {editing !== undefined && (
-        <Modal
-          title={editing ? "Manage access" : "Invite a teammate"}
-          close={() => {
-            setEditing(undefined);
-            setError("");
-          }}
+      <div className="tabs">
+        <button
+          className={tab === "members" ? "selected" : ""}
+          onClick={() => setTab("members")}
         >
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setBusy(true);
-              setError("");
-              const data = new FormData(e.currentTarget);
-              try {
-                const payload = {
-                  name: data.get("name"),
-                  email: data.get("email"),
-                  roles: data.getAll("roles"),
-                  departmentIds: data.getAll("departments"),
-                  status: data.get("status"),
-                  overrides: editing?.overrides || [],
-                };
-                if (editing) {
-                  await api(
-                    `/events/${eventId}/users/${editing.userId}`,
-                    "PATCH",
-                    payload,
-                  );
-                  notify("Permissions updated; sessions revoked");
-                } else {
-                  const result = await api(
-                    `/events/${eventId}/invitations`,
-                    "POST",
-                    payload,
-                  );
-                  setLink(result.url);
-                  notify("Invitation created");
-                }
-                setEditing(undefined);
-              } catch (e) {
-                setError((e as Error).message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            <label>
-              Name
-              <input
-                name="name"
-                defaultValue={editing?.user.name || ""}
-                required
-                readOnly={!!editing}
-              />
-            </label>
-            <label>
-              Email
-              <input
-                name="email"
-                type="email"
-                defaultValue={editing?.user.email || ""}
-                required
-                readOnly={!!editing}
-              />
-            </label>
-            <fieldset>
-              <legend>Roles</legend>
-              <div className="checkbox-grid">
-                {roles.map((role) => (
-                  <label key={role}>
-                    <input
-                      type="checkbox"
-                      name="roles"
-                      value={role}
-                      defaultChecked={editing?.roles.includes(role) || false}
-                    />
-                    {role}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-            <fieldset>
-              <legend>Assigned departments</legend>
-              <div className="checkbox-grid">
-                {departments.data?.items.map((d: any) => (
-                  <label key={d.id}>
-                    <input
-                      type="checkbox"
-                      name="departments"
-                      value={d.id}
-                      defaultChecked={
-                        editing?.departmentIds.includes(d.id) || false
-                      }
-                    />
-                    {d.name}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-            {editing && (
-              <label>
-                Account status
-                <select name="status" defaultValue={editing.user.status}>
-                  <option>Active</option>
-                  <option>Suspended</option>
-                </select>
-              </label>
-            )}
-            <ErrorBox error={error} />
-            <div className="form-actions">
-              {editing && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const result = await api(
-                        `/events/${eventId}/invitations`,
-                        "POST",
-                        {
-                          email: editing.user.email,
-                          name: editing.user.name,
-                          roles: editing.roles,
-                          departmentIds: editing.departmentIds,
-                          kind: "recovery",
-                        },
-                      );
-                      setLink(result.url);
-                      setEditing(undefined);
-                    } catch (e) {
-                      setError((e as Error).message);
-                    }
-                  }}
-                >
-                  Create recovery link
-                </button>
-              )}
-              <button className="primary" disabled={busy}>
-                {busy
-                  ? "Saving…"
-                  : editing
-                    ? "Save access"
-                    : "Create invitation"}
-              </button>
+          Members ({membersQuery.data?.items?.length ?? 0})
+        </button>
+        <button
+          className={tab === "roles" ? "selected" : ""}
+          onClick={() => setTab("roles")}
+        >
+          Custom Roles ({customRoles.length})
+        </button>
+        <button
+          className={tab === "invitations" ? "selected" : ""}
+          onClick={() => setTab("invitations")}
+        >
+          Invitations ({invitationsQuery.data?.items?.length ?? 0})
+        </button>
+      </div>
+
+      <ErrorBox error={actionError} />
+
+      {tab === "members" && (
+        <section className="panel">
+          <PanelTitle
+            title="Event members"
+            subtitle="Built-in roles, custom roles, department scopes, and per-user permission overrides."
+            action="Invite user"
+            onClick={() => setEditing(null)}
+          />
+          <ErrorBox
+            error={
+              membersQuery.error || rolesQuery.error || departmentsQuery.error
+            }
+          />
+          {membersQuery.isLoading ? (
+            <div className="skeleton">Loading event members…</div>
+          ) : !membersQuery.data?.items?.length ? (
+            <Empty title="No members yet" />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Email</th>
+                    <th>Roles & overrides</th>
+                    <th>Departments</th>
+                    <th>Status</th>
+                    <th>Access</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {membersQuery.data.items.map((m: any) => {
+                    const roleList = formatRoleLabels(m);
+                    const overrideCount = Array.isArray(m.overrides)
+                      ? m.overrides.length
+                      : 0;
+                    const deptNames = (m.departmentIds || []).map(
+                      (id: string) => departmentMap.get(id) || id,
+                    );
+                    return (
+                      <tr key={m.id}>
+                        <td className="primary-cell">{m.user.name}</td>
+                        <td>{m.user.email}</td>
+                        <td>
+                          <div className="badge-group">
+                            {roleList.map((r) => (
+                              <Badge key={r}>{r}</Badge>
+                            ))}
+                            {overrideCount > 0 && (
+                              <span className="badge yellow">
+                                {overrideCount} override
+                                {overrideCount === 1 ? "" : "s"}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          {deptNames.length ? (
+                            deptNames.join(", ")
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                        <td>
+                          <Badge>{m.user.status}</Badge>
+                        </td>
+                        <td>
+                          <button onClick={() => setEditing(m)}>Manage</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
-          </form>
-        </Modal>
+          )}
+        </section>
       )}
+
+      {tab === "roles" && (
+        <section className="panel">
+          <PanelTitle
+            title="Custom access roles"
+            subtitle="Combine module-level actions and scopes. Users and imports remain restricted to Super Admin."
+            action="Create custom role"
+            onClick={() => setRoleEditor(null)}
+          />
+          <ErrorBox error={rolesQuery.error} />
+          {rolesQuery.isLoading ? (
+            <div className="skeleton">Loading custom roles…</div>
+          ) : !customRoles.length ? (
+            <Empty
+              title="No custom roles yet"
+              detail="Create a custom role when a teammate needs a tailored combination of module permissions."
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Role name</th>
+                    <th>Permissions</th>
+                    <th>Created</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {customRoles.map((role: any) => (
+                    <tr key={role.id}>
+                      <td className="primary-cell">{role.name}</td>
+                      <td>
+                        <div className="badge-group">
+                          {(role.permissions || []).map(
+                            (p: Permission, idx: number) => (
+                              <span
+                                key={`${p.module}-${p.action}-${idx}`}
+                                className={
+                                  "badge " +
+                                  (p.effect === "deny" ? "pink" : "neutral")
+                                }
+                              >
+                                {p.module}:{p.action} ({p.scope || "all"})
+                              </span>
+                            ),
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        {new Date(role.createdAt).toLocaleDateString("en-IN", {
+                          timeZone: "Asia/Kolkata",
+                        })}
+                      </td>
+                      <td>
+                        <button onClick={() => setRoleEditor(role)}>
+                          Edit role
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {tab === "invitations" && (
+        <section className="panel">
+          <PanelTitle
+            title="Invitations & recovery links"
+            subtitle="Activation tokens are shown only at creation and cannot be viewed again. Pending links can be revoked."
+          />
+          <ErrorBox error={invitationsQuery.error} />
+          {invitationsQuery.isLoading ? (
+            <div className="skeleton">Loading invitations…</div>
+          ) : !invitationsQuery.data?.items?.length ? (
+            <Empty
+              title="No invitations yet"
+              detail="Invite teammates from the Members tab to issue a one-time activation link."
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Recipient</th>
+                    <th>Email</th>
+                    <th>Type</th>
+                    <th>Roles</th>
+                    <th>Status</th>
+                    <th>Expires</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invitationsQuery.data.items.map((inv: any) => {
+                    const isAccepted = !!inv.acceptedAt;
+                    const isExpired =
+                      !isAccepted && new Date(inv.expiresAt) <= new Date();
+                    const isPending = !isAccepted && !isExpired;
+                    const statusLabel = isAccepted
+                      ? "Confirmed"
+                      : isExpired
+                        ? "Expired / Revoked"
+                        : "Pending";
+                    return (
+                      <tr key={inv.id}>
+                        <td className="primary-cell">{inv.name}</td>
+                        <td>{inv.email}</td>
+                        <td>
+                          <Badge>{inv.kind}</Badge>
+                        </td>
+                        <td>
+                          <div className="badge-group">
+                            {formatRoleLabels(inv).map((r) => (
+                              <Badge key={r}>{r}</Badge>
+                            ))}
+                          </div>
+                        </td>
+                        <td>
+                          <Badge>
+                            {isAccepted ? "Accepted" : statusLabel}
+                          </Badge>
+                        </td>
+                        <td>
+                          {new Date(inv.expiresAt).toLocaleString("en-IN", {
+                            timeZone: "Asia/Kolkata",
+                          })}
+                        </td>
+                        <td>
+                          {isPending ? (
+                            <button
+                              className="danger"
+                              disabled={revokingId === inv.id}
+                              onClick={async () => {
+                                if (
+                                  !confirm(
+                                    `Revoke the pending ${inv.kind} link for ${inv.email}?`,
+                                  )
+                                )
+                                  return;
+                                setActionError("");
+                                setRevokingId(inv.id);
+                                try {
+                                  await api(
+                                    `/events/${eventId}/invitations/${inv.id}/revoke`,
+                                    "POST",
+                                    {},
+                                  );
+                                  notify("Invitation revoked");
+                                } catch (err) {
+                                  setActionError((err as Error).message);
+                                } finally {
+                                  setRevokingId("");
+                                }
+                              }}
+                            >
+                              {revokingId === inv.id
+                                ? "Revoking…"
+                                : "Revoke"}
+                            </button>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {editing !== undefined && (
+        <MemberModal
+          key={editing ? editing.userId : "invite"}
+          eventId={eventId}
+          editing={editing}
+          customRoles={customRoles}
+          departments={departments}
+          close={() => setEditing(undefined)}
+          onInviteLink={setLink}
+          notify={notify}
+        />
+      )}
+
+      {roleEditor !== undefined && (
+        <CustomRoleModal
+          key={roleEditor ? roleEditor.id : "new-role"}
+          eventId={eventId}
+          role={roleEditor}
+          close={() => setRoleEditor(undefined)}
+          notify={notify}
+        />
+      )}
+
       {link && (
         <Modal title="Share this link privately" close={() => setLink("")}>
-          <p>
+          <div className="notice">
+            <ShieldCheck size={18} />
             This one-time link allows the recipient to choose their password. It
-            expires in 48 hours.
-          </p>
+            expires in 48 hours and will not be shown again.
+          </div>
           <textarea
             aria-label="Activation link"
             readOnly
