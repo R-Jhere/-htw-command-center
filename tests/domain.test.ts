@@ -76,10 +76,60 @@ describe("Planning calculations", () => {
 });
 describe("Permission policy", () => {
   const base = { userId: "u", departmentIds: ["d"], roles: ["Volunteer"] };
-  it("restricts volunteers to their own tasks and denies contact data", () => {
-    expect(scope(base, "tasks", "edit")).toBe("own");
+  it("restricts volunteers to assigned tasks and denies contact data", () => {
+    expect(scope(base, "tasks", "view")).toBe("assigned");
+    expect(scope(base, "tasks", "edit")).toBe("assigned");
     expect(scope(base, "volunteers", "view")).toBe(false);
     expect(scope(base, "tasks", "create")).toBe(false);
+    expect(scope(base, "tasks", "archive")).toBe(false);
+    expect(scope(base, "tasks", "export")).toBe(false);
+    expect(scope(base, "expenses", "view")).toBe(false);
+  });
+  it("keeps assigned distinct from own and enforces scope rules in permissionSchema", async () => {
+    const { permissionSchema } = await import("../packages/shared/domain");
+    expect(
+      scope(
+        {
+          ...base,
+          roles: ["Viewer"],
+          permissions: [{ module: "tasks", action: "edit", scope: "own" }],
+        },
+        "tasks",
+        "edit",
+      ),
+    ).toBe("own");
+    expect(
+      scope(
+        {
+          ...base,
+          roles: ["Volunteer"],
+          permissions: [{ module: "tasks", action: "edit", scope: "own" }],
+        },
+        "tasks",
+        "edit",
+      ),
+    ).toBe("assigned");
+    expect(
+      permissionSchema.safeParse({
+        module: "tasks",
+        action: "edit",
+        scope: "assigned",
+      }).success,
+    ).toBe(true);
+    expect(
+      permissionSchema.safeParse({
+        module: "expenses",
+        action: "edit",
+        scope: "assigned",
+      }).success,
+    ).toBe(false);
+    expect(
+      permissionSchema.safeParse({
+        module: "reports",
+        action: "view",
+        scope: "own",
+      }).success,
+    ).toBe(false);
   });
   it("combines roles without dropping scope", () => {
     expect(
