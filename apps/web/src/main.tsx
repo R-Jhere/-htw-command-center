@@ -5,6 +5,7 @@ import { Records } from "./features/Records";
 import { EventSettings, Timeline } from "./features/Settings";
 import { Reports } from "./features/Reports";
 import { Profile, UserManagement } from "./features/Users";
+import { Imports } from "./features/Imports";
 import { Login } from "./features/Login";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -98,6 +99,7 @@ const navigation: {
       ["documents", "Documents", FolderOpen],
       ["reports", "Reports", BarChart3],
       ["users", "Users & Permissions", KeyRound],
+      ["imports", "Spreadsheet Imports", Package],
       ["activity", "Activity Log", History],
     ],
   },
@@ -320,6 +322,8 @@ function App() {
             <Profile user={me.data.user} />
           ) : page === "users" ? (
             <UserManagement eventId={eventId} notify={notify} />
+          ) : page === "imports" ? (
+            <Imports eventId={eventId} notify={notify} />
           ) : (
             <Records
               key={eventId+page}
@@ -362,6 +366,7 @@ const descriptions: Record<string, string> = {
   reports: "The full picture, ready to share with authorized teammates.",
   settings: "The planning assumptions that keep everything in sync.",
   users: "The right access for the right people.",
+  imports: "Preview, validate, reconcile, and safely manage workbook snapshots.",
   activity: "A traceable history of changes to this event.",
 };
 createRoot(document.getElementById("root")!).render(

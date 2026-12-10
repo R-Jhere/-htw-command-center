@@ -2,6 +2,7 @@ import { beforeAll, afterAll, describe, it, expect } from "vitest";
 import request from "supertest";
 import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { app } from "../apps/api/src/app";
 import { db } from "../apps/api/src/db";
 const enabled = process.env.RUN_INTEGRATION === "1";
@@ -554,6 +555,200 @@ describe.skipIf(!enabled)(
         .set("Origin", origin)
         .send({ token: invToken, password });
       expect(acceptRevoked.status).toBe(400);
+    });
+    it("enforces import preview, duplicate detection, confirmation, rollback conflict blocking, and safe rollback", async () => {
+      if (!existsSync("docs/source-workbook.json")) return;
+      const baseSnapshot = JSON.parse(
+        readFileSync("docs/source-workbook.json", "utf8"),
+      );
+      const makeSnapshot = () => {
+        const clone = structuredClone(baseSnapshot);
+        clone.sheets.Departments.values[3][2] = `Integration import ${randomUUID()}`;
+        return clone;
+      };
+
+      const badPreview = await admin
+        .post(base() + "/imports/preview")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({});
+      expect(badPreview.status).toBe(400);
+
+      const conflictPreview = await admin
+        .post(base() + "/imports/preview")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send(makeSnapshot());
+      expect(conflictPreview.status).toBe(200);
+      expect(conflictPreview.body.errors.length).toBeGreaterThan(0);
+      expect(conflictPreview.body.summary.conflicts).toBeGreaterThan(0);
+
+      const importEvent = await db.event.create({
+        data: {
+          name: "Import test event",
+          theme: "Temp",
+          format: "Online",
+          startDate: "2027-02-26",
+          endDate: "2027-02-28",
+        },
+      });
+      const superAdminUser = await db.user.findFirstOrThrow({
+        where: { memberships: { some: { eventId, roles: { has: "Super Admin" } } } },
+      });
+      await db.membership.create({
+        data: {
+          eventId: importEvent.id,
+          userId: superAdminUser.id,
+          roles: ["Super Admin"],
+          departmentIds: [],
+        },
+      });
+      const impBase = `/api/v1/events/${importEvent.id}`;
+      const snapshot = makeSnapshot();
+
+      const preview = await admin
+        .post(impBase + "/imports/preview")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send(snapshot);
+      expect(preview.status).toBe(200);
+      expect(preview.body.errors).toEqual([]);
+      expect(preview.body.summary.additions).toBe(66);
+      expect(preview.body.summary.conflicts).toBe(0);
+      expect(preview.body.reconciliation.budgetPaise).toBe(39506500);
+
+      const badChecksum = await admin
+        .post(impBase + "/imports/confirm")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          snapshot,
+          checksum: "0".repeat(64),
+          version: preview.body.version,
+        });
+      expect(badChecksum.status).toBe(409);
+
+      const confirmed = await admin
+        .post(impBase + "/imports/confirm")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          snapshot,
+          checksum: preview.body.checksum,
+          version: preview.body.version,
+        });
+      expect(confirmed.status).toBe(200);
+      expect(confirmed.body.reconciliation.departments).toBe(10);
+      expect(confirmed.body.reconciliation.tasks).toBe(16);
+
+      const dupPreview = await admin
+        .post(impBase + "/imports/preview")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send(snapshot);
+      expect(dupPreview.status).toBe(200);
+      expect(
+        dupPreview.body.errors.some((e: string) =>
+          e.includes("already been imported"),
+        ),
+      ).toBe(true);
+
+      const history = await admin.get(impBase + "/imports");
+      expect(history.status).toBe(200);
+      expect(history.body.items).toHaveLength(1);
+      expect(history.body.items[0].status).toBe("Imported");
+      expect(history.body.audits.length).toBeGreaterThanOrEqual(1);
+
+      const cleanRollbackPreview = await admin.get(
+        `${impBase}/imports/${confirmed.body.batchId}/rollback-preview`,
+      );
+      expect(cleanRollbackPreview.status).toBe(200);
+      expect(cleanRollbackPreview.body.allowed).toBe(true);
+      expect(cleanRollbackPreview.body.records).toBe(66);
+
+      const importedTask = await db.task.findFirstOrThrow({
+        where: { eventId: importEvent.id },
+      });
+      await admin
+        .post(`${impBase}/tasks/${importedTask.id}/comments`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ content: "Edited after import" });
+
+      const blockedRollbackPreview = await admin.get(
+        `${impBase}/imports/${confirmed.body.batchId}/rollback-preview`,
+      );
+      expect(blockedRollbackPreview.status).toBe(200);
+      expect(blockedRollbackPreview.body.allowed).toBe(false);
+      expect(blockedRollbackPreview.body.blockers.length).toBeGreaterThan(0);
+
+      const blockedRollback = await admin
+        .post(`${impBase}/imports/${confirmed.body.batchId}/rollback`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ confirm: true });
+      expect(blockedRollback.status).toBe(409);
+
+      const cleanEvent = await db.event.create({
+        data: {
+          name: "Clean rollback event",
+          theme: "Temp",
+          format: "Online",
+          startDate: "2027-02-26",
+          endDate: "2027-02-28",
+        },
+      });
+      await db.membership.create({
+        data: {
+          eventId: cleanEvent.id,
+          userId: superAdminUser.id,
+          roles: ["Super Admin"],
+          departmentIds: [],
+        },
+      });
+      const cleanBase = `/api/v1/events/${cleanEvent.id}`;
+      const snap2 = makeSnapshot();
+      const prev2 = await admin
+        .post(cleanBase + "/imports/preview")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send(snap2);
+      const conf2 = await admin
+        .post(cleanBase + "/imports/confirm")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          snapshot: snap2,
+          checksum: prev2.body.checksum,
+          version: prev2.body.version,
+        });
+      expect(conf2.status).toBe(200);
+
+      const rb = await admin
+        .post(`${cleanBase}/imports/${conf2.body.batchId}/rollback`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ confirm: true });
+      expect(rb.status).toBe(200);
+      expect(rb.body.archivedRecords).toBe(66);
+      expect(
+        await db.department.count({
+          where: { eventId: cleanEvent.id, archived: false },
+        }),
+      ).toBe(0);
+      expect(
+        await db.department.count({
+          where: { eventId: cleanEvent.id, archived: true },
+        }),
+      ).toBe(10);
+
+      const reimportPreview = await admin
+        .post(cleanBase + "/imports/preview")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send(snap2);
+      expect(reimportPreview.status).toBe(200);
+      expect(reimportPreview.body.errors).toEqual([]);
     });
     it("supports one-time invitations, account activation and session revocation", async () => {
       const invitation = await admin

@@ -42,24 +42,46 @@ export default async function setup() {
       data: { eventId: event.id, name: "Technical", plannedSlots: 5 },
     });
   }
+  const importSandboxEvent = await db.event.create({
+    data: {
+      name: "E2E import sandbox",
+      theme: "Sandbox",
+      format: "Online",
+      startDate: "2027-02-26",
+      endDate: "2027-02-28",
+    },
+  });
   const user = await db.user.create({
     data: {
       name: "Test administrator",
       email,
       passwordHash: await bcrypt.hash(password, 4),
       memberships: {
-        create: {
-          eventId: event.id,
-          roles: ["Super Admin"],
-          departmentIds: [],
-        },
+        create: [
+          {
+            eventId: event.id,
+            roles: ["Super Admin"],
+            departmentIds: [],
+          },
+          {
+            eventId: importSandboxEvent.id,
+            roles: ["Super Admin"],
+            departmentIds: [],
+          },
+        ],
       },
     },
   });
   await mkdir(".data-test", { recursive: true });
   await writeFile(
     ".data-test/e2e-auth.json",
-    JSON.stringify({ email, password, eventId: event.id, userId: user.id }),
+    JSON.stringify({
+      email,
+      password,
+      eventId: event.id,
+      sandboxEventId: importSandboxEvent.id,
+      userId: user.id,
+    }),
     { mode: 0o600 },
   );
   await db.$disconnect();

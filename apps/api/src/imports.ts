@@ -23,14 +23,18 @@ function parse(snapshot: Snapshot) {
 export async function previewImport(snapshot: Snapshot, eventId?: string) {
   const parsed = parse(snapshot);
   const errors = [...parsed.errors];
+  const existingByModule: Record<string, Set<string>> = {};
   if (eventId) {
     for (const [module, model] of Object.entries(modelMap)) {
-      const existing = await (db as any)[model].count({
+      const existing = await (db as any)[model].findMany({
         where: { eventId, archived: false },
       });
-      if (existing && parsed.records.some((r) => r.module === module))
+      existingByModule[module] = new Set(
+        existing.map((item: any) => String(item.name || item.title || "")),
+      );
+      if (existing.length && parsed.records.some((r) => r.module === module))
         errors.push(
-          `${module}: existing live records must be reconciled before importing`,
+          `${module}: existing live records (${existing.length}) must be reconciled or rolled back before importing`,
         );
     }
   }
@@ -41,18 +45,74 @@ export async function previewImport(snapshot: Snapshot, eventId?: string) {
   const event = eventId
     ? await db.event.findUniqueOrThrow({ where: { id: eventId } })
     : null;
+  const eventFields = [
+    "name",
+    "description",
+    "theme",
+    "format",
+    "venue",
+    "startDate",
+    "endDate",
+    "durationHours",
+    "status",
+    "finalistTeams",
+    "teamSize",
+    "feePaise",
+    "universityPaise",
+    "sponsorshipTargetPaise",
+    "contingencyBps",
+    "prizeOption",
+  ] as const;
+  const eventChanges = event
+    ? eventFields
+        .map((field) => ({
+          field,
+          current: (event as any)[field] ?? null,
+          proposed: (parsed.event as any)[field] ?? null,
+          changed:
+            ((event as any)[field] ?? null) !==
+            ((parsed.event as any)[field] ?? null),
+        }))
+        .filter((c) => c.changed)
+    : [];
+  const records = parsed.records.map((r) => {
+    const label = String(r.data.name || r.data.title || "");
+    const existingSet = existingByModule[r.module];
+    const hasModuleRecords = (existingSet?.size || 0) > 0;
+    const matchesExisting = existingSet?.has(label) || false;
+    const action: "add" | "unchanged" | "conflict" = !eventId
+      ? "add"
+      : matchesExisting
+        ? "conflict"
+        : hasModuleRecords
+          ? "conflict"
+          : "add";
+    return {
+      module: r.module,
+      worksheet: r.worksheet,
+      range: r.range,
+      name: label,
+      status: r.data.status || null,
+      action,
+    };
+  });
+  const summary = {
+    additions: records.filter((r) => r.action === "add").length,
+    updates: eventChanges.length,
+    unchanged: event ? eventFields.length - eventChanges.length : 0,
+    conflicts: records.filter((r) => r.action === "conflict").length,
+  };
   return {
+    workbook: snapshot.workbook,
+    sourceId: snapshot.id,
+    capturedAt: snapshot.capturedAt,
     checksum: parsed.checksum,
     version: event?.version,
     errors,
     reconciliation: parsed.reconciliation,
-    records: parsed.records.map((r) => ({
-      module: r.module,
-      worksheet: r.worksheet,
-      range: r.range,
-      name: r.data.name || r.data.title,
-      status: r.data.status || null,
-    })),
+    summary,
+    eventChanges,
+    records,
   };
 }
 export async function commitImport(
@@ -62,6 +122,7 @@ export async function commitImport(
     actorId?: string;
     checksum?: string;
     version?: number;
+    requestId?: string;
   } = {},
 ) {
   const parsed = parse(snapshot);
@@ -76,22 +137,23 @@ export async function commitImport(
         })
       )
         throw error("Snapshot already imported", 409);
-      let event;
+      let event,
+        beforeEvent: any = undefined;
       if (options.eventId) {
-        event = await tx.event.findUniqueOrThrow({
+        beforeEvent = await tx.event.findUniqueOrThrow({
           where: { id: options.eventId },
         });
-        if (event.version !== options.version)
+        if (beforeEvent.version !== options.version)
           throw error("Event changed since preview", 409);
         for (const model of Object.values(modelMap))
           if (
             await (tx as any)[model].count({
-              where: { eventId: event.id, archived: false },
+              where: { eventId: beforeEvent.id, archived: false },
             })
           )
             throw error("Import would overwrite existing live records", 409);
         event = await tx.event.update({
-          where: { id: event.id },
+          where: { id: beforeEvent.id },
           data: { ...parsed.event, version: { increment: 1 } },
         });
       } else {
@@ -180,7 +242,20 @@ export async function commitImport(
           action: "source workbook imported",
           module: "imports",
           recordId: batch.id,
-          after: parsed.reconciliation,
+          before: beforeEvent
+            ? {
+                name: beforeEvent.name,
+                startDate: beforeEvent.startDate,
+                endDate: beforeEvent.endDate,
+                version: beforeEvent.version,
+              }
+            : undefined,
+          after: {
+            workbook: snapshot.workbook,
+            checksum: parsed.checksum,
+            ...parsed.reconciliation,
+          },
+          requestId: options.requestId,
         },
       });
       return {
@@ -216,7 +291,9 @@ async function rollbackCheck(tx: any, batchId: string, eventId: string) {
       where: { id: r.recordId },
     });
     if (!item || item.version !== 1 || item.archived)
-      blockers.push(`${r.module}: ${r.recordId} has changed`);
+      blockers.push(
+        `${r.module}: ${item?.name || item?.title || r.recordId} was modified or archived after import`,
+      );
   }
   const ids = (module: string) =>
     batch.records
@@ -251,6 +328,17 @@ async function rollbackCheck(tx: any, batchId: string, eventId: string) {
       tx.taskComment.count({ where: { taskId: { in: ids("tasks") } } }),
     ],
     [
+      "task dependencies",
+      tx.taskDependency.count({
+        where: {
+          OR: [
+            { taskId: { in: ids("tasks") } },
+            { dependsOnId: { in: ids("tasks") } },
+          ],
+        },
+      }),
+    ],
+    [
       "new department tasks",
       tx.task.count({
         where: {
@@ -268,6 +356,30 @@ async function rollbackCheck(tx: any, batchId: string, eventId: string) {
     [
       "sponsor receipts",
       tx.sponsorPayment.count({
+        where: { sponsorId: { in: ids("sponsors") } },
+      }),
+    ],
+    [
+      "sponsor contacts",
+      tx.sponsorContact.count({
+        where: { sponsorId: { in: ids("sponsors") } },
+      }),
+    ],
+    [
+      "sponsorship opportunities",
+      tx.sponsorshipOpportunity.count({
+        where: { sponsorId: { in: ids("sponsors") } },
+      }),
+    ],
+    [
+      "sponsor activities",
+      tx.sponsorActivity.count({
+        where: { sponsorId: { in: ids("sponsors") } },
+      }),
+    ],
+    [
+      "sponsor deliverables",
+      tx.sponsorDeliverable.count({
         where: { sponsorId: { in: ids("sponsors") } },
       }),
     ],
@@ -301,6 +413,7 @@ export async function rollbackImport(
   batchId: string,
   eventId: string,
   actorId: string,
+  requestId?: string,
 ) {
   return db.$transaction(
     async (tx) => {
@@ -333,7 +446,8 @@ export async function rollbackImport(
           action: "import rolled back",
           module: "imports",
           recordId: batchId,
-          after: { archivedRecords: records },
+          after: { workbook: batch.workbook, archivedRecords: records },
+          requestId,
         },
       });
       return { ok: true, archivedRecords: records };

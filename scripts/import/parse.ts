@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import {
   budgetTotals,
   deadline,
@@ -11,7 +12,19 @@ export type Snapshot = {
   capturedAt: string;
   sheets: Record<string, { range: string; values: unknown[][] }>;
 };
+const snapshotSchema = z.object({
+  workbook: z.string().trim().min(1).max(300),
+  id: z.string().trim().min(1).max(300),
+  capturedAt: z.string().trim().min(1).max(100),
+  sheets: z.record(
+    z.object({
+      range: z.string(),
+      values: z.array(z.array(z.unknown())),
+    }),
+  ),
+});
 export function parseWorkbook(snapshot: Snapshot) {
+  snapshotSchema.parse(snapshot);
   const errors: string[] = [],
     records: { module: string; worksheet: string; range: string; data: any }[] =
       [];

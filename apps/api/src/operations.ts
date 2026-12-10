@@ -718,8 +718,8 @@ export function registerOperations(router: Router, c: any) {
     "/imports",
     wrap(async (req: any, res: any) => {
       requireAccess(req, "imports", "view");
-      res.json({
-        items: await db.importBatch.findMany({
+      const [items, audits] = await Promise.all([
+        db.importBatch.findMany({
           where: {
             OR: [
               { eventId: req.eventId },
@@ -733,7 +733,13 @@ export function registerOperations(router: Router, c: any) {
           include: { records: true },
           orderBy: { importedAt: "desc" },
         }),
-      });
+        db.auditLog.findMany({
+          where: { eventId: req.eventId, module: "imports" },
+          orderBy: { createdAt: "desc" },
+          take: 50,
+        }),
+      ]);
+      res.json({ items, audits });
     }),
   );
   router.post(
@@ -760,6 +766,7 @@ export function registerOperations(router: Router, c: any) {
           actorId: req.user.id,
           checksum: input.checksum,
           version: input.version,
+          requestId: req.requestId,
         }),
       );
     }),
@@ -776,7 +783,14 @@ export function registerOperations(router: Router, c: any) {
     wrap(async (req: any, res: any) => {
       requireAccess(req, "imports", "manage");
       z.literal(true).parse(req.body.confirm);
-      res.json(await rollbackImport(req.params.id, req.eventId, req.user.id));
+      res.json(
+        await rollbackImport(
+          req.params.id,
+          req.eventId,
+          req.user.id,
+          req.requestId,
+        ),
+      );
     }),
   );
 }

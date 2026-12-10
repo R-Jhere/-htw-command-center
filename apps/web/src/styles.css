@@ -2493,3 +2493,38 @@ th {
     grid-column: span 2;
   }
 }
+.import-form {
+  padding: 20px;
+}
+.import-file-meta {
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+.import-error-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+.import-summary-badges {
+  margin-bottom: 18px;
+}
+.import-preview-table {
+  max-height: 280px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  margin-bottom: 18px;
+}
+.import-confirm-box {
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.import-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+.import-checkbox input {
+  flex-shrink: 0;
+}

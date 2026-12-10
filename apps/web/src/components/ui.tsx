@@ -38,11 +38,15 @@ export function Badge({ children }: { children: React.ReactNode }) {
     <span
       className={
         "badge " +
-        (/Completed|Approved|Active|Received|Briefed|Confirmed|Accepted/.test(value)
+        (/Completed|Approved|Active|Received|Briefed|Confirmed|Accepted|Imported|Allowed|Valid|^add$/.test(
+          value,
+        )
           ? "green"
           : /Pending|progress|Started|Submitted|Updated/.test(value)
             ? "yellow"
-            : /Blocked|Rejected|Overdue|Suspended|Revoked|Expired/.test(value)
+            : /Blocked|Rejected|Overdue|Suspended|Revoked|Expired|Rolled back|Conflict|conflict/.test(
+                  value,
+                )
               ? "pink"
               : "neutral")
       }

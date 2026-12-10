@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 const credentials = () =>
   JSON.parse(readFileSync(".data-test/e2e-auth.json", "utf8"));
 test.beforeEach(async ({ page }) => {
@@ -11,6 +11,10 @@ test.beforeEach(async ({ page }) => {
   await expect(
     page.getByRole("heading", { name: "Mission control." }),
   ).toBeVisible();
+  const switcher = page.getByLabel("Active event");
+  if (await switcher.isVisible()) {
+    await switcher.selectOption(auth.eventId);
+  }
 });
 test("dashboard renders database values and all navigation sections load", async ({
   page,
@@ -31,6 +35,7 @@ test("dashboard renders database values and all navigation sections load", async
     "Documents",
     "Reports",
     "Users & Permissions",
+    "Spreadsheet Imports",
     "Activity Log",
   ]) {
     await page.getByRole("button", { name: section, exact: true }).click();
@@ -112,6 +117,9 @@ test("supports account invitation and one-time activation", async ({
   await expect(
     invitePage.getByRole("button", { name: "Budget & Expenses", exact: true }),
   ).toHaveCount(0);
+  await expect(
+    invitePage.getByRole("button", { name: "Spreadsheet Imports", exact: true }),
+  ).toHaveCount(0);
   await invitePage
     .getByRole("button", { name: "Volunteers", exact: true })
     .click();
@@ -188,6 +196,74 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
   page.once("dialog", (d) => d.accept());
   await row.getByRole("button", { name: "Revoke" }).click();
   await expect(row.getByText("Expired / Revoked")).toBeVisible();
+});
+test("manages spreadsheet import preview, confirmation, batch history, and safe rollback", async ({
+  page,
+}) => {
+  test.skip(!existsSync("docs/source-workbook.json"), "Requires workbook snapshot");
+  const auth = credentials();
+  const snapshot = JSON.parse(readFileSync("docs/source-workbook.json", "utf8"));
+  snapshot.sheets.Departments.values[3][2] = `E2E import ${Date.now()}`;
+
+  await page.getByRole("button", { name: "Spreadsheet Imports", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Spreadsheet Imports", exact: true }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Paste JSON instead" }).click();
+  await page
+    .getByLabel("Workbook snapshot JSON")
+    .fill(JSON.stringify(snapshot));
+  await page.getByRole("button", { name: "Preview import" }).click();
+  const conflictDialog = page.getByRole("dialog");
+  await expect(
+    conflictDialog.getByText("Validation & conflict checks blocked this import:"),
+  ).toBeVisible();
+  await expect(
+    conflictDialog.getByRole("button", { name: "Confirm & Commit Import" }),
+  ).toHaveCount(0);
+  await conflictDialog.getByRole("button", { name: "Close preview" }).click();
+
+  await page.getByLabel("Active event").selectOption(auth.sandboxEventId);
+  await page.getByRole("button", { name: "Spreadsheet Imports", exact: true }).click();
+  await page.getByRole("button", { name: "Paste JSON instead" }).click();
+  await page
+    .getByLabel("Workbook snapshot JSON")
+    .fill(JSON.stringify(snapshot));
+  await page.getByRole("button", { name: "Preview import" }).click();
+
+  const previewDialog = page.getByRole("dialog");
+  await expect(previewDialog.getByText("Additions: 66")).toBeVisible();
+  await expect(previewDialog.getByText("Conflicts: 0")).toBeVisible();
+  await previewDialog.getByRole("checkbox").check();
+  await previewDialog
+    .getByRole("button", { name: "Confirm & Commit Import" })
+    .click();
+  await expect(previewDialog).not.toBeVisible();
+
+  const batchRow = page
+    .locator("tr", { hasText: snapshot.workbook })
+    .filter({ has: page.getByRole("button", { name: "Details" }) })
+    .first();
+  await expect(batchRow.getByText("Imported", { exact: true })).toBeVisible();
+  await batchRow.getByRole("button", { name: "Rollback…" }).click();
+
+  const rollbackDialog = page.getByRole("dialog");
+  await expect(rollbackDialog.getByText("Allowed")).toBeVisible();
+  await rollbackDialog.getByRole("checkbox").check();
+  await rollbackDialog
+    .getByRole("button", { name: "Confirm Rollback" })
+    .click();
+  await expect(rollbackDialog).not.toBeVisible();
+  await expect(batchRow.getByText("Rolled back")).toBeVisible();
+  await expect(page.getByText("import rolled back")).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
 });
 test("mobile navigation is usable without page overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
