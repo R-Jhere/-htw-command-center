@@ -3,6 +3,9 @@ import {
   deadline,
   progress,
   budgetTotals,
+  budgetCategorySummaries,
+  sponsorMetrics,
+  summarizeFinancials,
   inventoryTotals,
   scope,
   csv,
@@ -207,3 +210,180 @@ describe.skipIf(!existsSync("docs/source-workbook.json"))(
     });
   },
 );
+describe("Financial & sponsorship analytics calculations", () => {
+  const baseEvent = {
+    finalistTeams: 50,
+    teamSize: 4,
+    feePaise: 50000,
+    universityPaise: 15000000,
+    sponsorshipTargetPaise: 25000000,
+    contingencyBps: 1000,
+  };
+
+  it("handles empty datasets and zero actual expenses without treating projections as confirmed", () => {
+    const empty = summarizeFinancials({
+      event: baseEvent,
+      budget: [],
+      expenses: [],
+      sponsors: [],
+      funding: [],
+    });
+    expect(empty.total).toBe(0);
+    expect(empty.approvedBudgetPaise).toBe(0);
+    expect(empty.actualExpenses).toBe(0);
+    expect(empty.committedExpenses).toBe(0);
+    expect(empty.remainingBudgetPaise).toBe(0);
+    expect(empty.sponsorshipRequested).toBe(0);
+    expect(empty.sponsorshipCommitted).toBe(0);
+    expect(empty.sponsorshipReceived).toBe(0);
+    expect(empty.confirmedUniversityPaise).toBe(0);
+    expect(empty.confirmedRegistrationPaise).toBe(0);
+    expect(empty.registration).toBe(10000000);
+    expect(empty.projectedUniversityPaise).toBe(15000000);
+
+    const zeroSpend = summarizeFinancials({
+      event: baseEvent,
+      budget: [{ id: "c1", name: "Prizes", projectedPaise: 17500000, approvedPaise: null }],
+      expenses: [
+        { categoryId: "c1", amountPaise: 500000, status: "Draft" },
+        { categoryId: "c1", amountPaise: 700000, status: "Submitted" },
+        { categoryId: "c1", amountPaise: 900000, status: "Rejected" },
+        { categoryId: "c1", amountPaise: 300000, status: "Cancelled" },
+      ],
+      sponsors: [],
+      funding: [],
+    });
+    expect(zeroSpend.total).toBe(19250000);
+    expect(zeroSpend.approvedBudgetPaise).toBe(0);
+    expect(zeroSpend.actualExpenses).toBe(0);
+    expect(zeroSpend.committedExpenses).toBe(0);
+    expect(zeroSpend.pendingExpenses).toBe(700000);
+    expect(zeroSpend.remainingBudgetPaise).toBe(19250000);
+    expect(zeroSpend.budgetVariancePaise).toBe(-19250000);
+  });
+
+  it("computes category summaries, committed vs paid expenses, and variance accurately", () => {
+    const rows = budgetCategorySummaries(
+      [
+        { id: "c1", name: "Food", projectedPaise: 7500000, approvedPaise: 7000000 },
+        { id: "c2", name: "Hospitality", projectedPaise: 1500000, approvedPaise: null },
+      ],
+      [
+        { categoryId: "c1", amountPaise: 2000000, status: "Paid" },
+        { categoryId: "c1", amountPaise: 1500000, status: "Approved" },
+        { categoryId: "c1", amountPaise: 500000, status: "Submitted" },
+        { categoryId: "c2", amountPaise: 1800000, status: "Paid" },
+      ],
+    );
+    expect(rows[0]).toMatchObject({
+      committedPaise: 1500000,
+      actualPaise: 2000000,
+      pendingPaise: 500000,
+      remainingPaise: 4000000,
+      variancePaise: -5500000,
+    });
+    expect(rows[1]).toMatchObject({
+      committedPaise: 0,
+      actualPaise: 1800000,
+      remainingPaise: -300000,
+      variancePaise: 300000,
+    });
+  });
+
+  it("prevents double-counting partial/multiple sponsor payments and separates in-kind contributions", () => {
+    const sharedPay1 = { id: "p1", opportunityId: "o1", amountPaise: 1500000 };
+    const sharedPay2 = { id: "p2", opportunityId: "o1", amountPaise: 2000000 };
+    const reversal = { id: "p3", opportunityId: "o1", amountPaise: -500000 };
+
+    const cashAndInKind = sponsorMetrics({
+      contributionType: "Cash",
+      requestedPaise: 5000000,
+      committedPaise: 5000000,
+      payments: [sharedPay1, sharedPay2, reversal],
+      opportunities: [
+        {
+          id: "o1",
+          contributionType: "Cash",
+          requestedPaise: 5000000,
+          committedPaise: 5000000,
+          payments: [sharedPay1, sharedPay2, reversal],
+        },
+        {
+          id: "o2",
+          contributionType: "In-kind",
+          requestedPaise: 2500000,
+          committedPaise: 2500000,
+        },
+      ],
+      deliverables: [{ status: "Completed" }, { status: "In progress" }],
+    });
+
+    expect(cashAndInKind.requestedPaise).toBe(5000000);
+    expect(cashAndInKind.committedPaise).toBe(5000000);
+    expect(cashAndInKind.receivedPaise).toBe(3000000);
+    expect(cashAndInKind.pendingReceivablesPaise).toBe(2000000);
+    expect(cashAndInKind.inKindCommittedPaise).toBe(2500000);
+    expect(cashAndInKind.deliverablesCompleted).toBe(1);
+    expect(cashAndInKind.deliverablesTotal).toBe(2);
+
+    const summary = summarizeFinancials({
+      event: baseEvent,
+      sponsors: [
+        {
+          contributionType: "Cash",
+          requestedPaise: 5000000,
+          committedPaise: 5000000,
+          payments: [sharedPay1, sharedPay2, reversal],
+          opportunities: [
+            {
+              id: "o1",
+              contributionType: "Cash",
+              requestedPaise: 5000000,
+              committedPaise: 5000000,
+              payments: [sharedPay1, sharedPay2, reversal],
+            },
+          ],
+        },
+        {
+          contributionType: "Cash",
+          requestedPaise: 1000000,
+          committedPaise: 1000000,
+          payments: [{ id: "p4", amountPaise: 1500000 }],
+        },
+        {
+          contributionType: "In-kind",
+          requestedPaise: 4000000,
+          committedPaise: 4000000,
+          payments: [],
+        },
+      ],
+      funding: [
+        {
+          name: "University Support Grant",
+          expectedPaise: 15000000,
+          confirmedPaise: 10000000,
+          receivedPaise: 5000000,
+          status: "Partially received",
+        },
+        {
+          name: "Participant Registration Fees",
+          expectedPaise: 10000000,
+          confirmedPaise: 2000000,
+          receivedPaise: 2000000,
+          status: "Received",
+        },
+      ],
+    });
+
+    expect(summary.sponsorshipRequested).toBe(6000000);
+    expect(summary.sponsorshipCommitted).toBe(6000000);
+    expect(summary.sponsorshipReceived).toBe(4500000);
+    expect(summary.sponsorshipPendingReceivables).toBe(2000000);
+    expect(summary.inKindCount).toBe(1);
+    expect(summary.inKindCommitted).toBe(4000000);
+    expect(summary.confirmedUniversityPaise).toBe(10000000);
+    expect(summary.receivedUniversityPaise).toBe(5000000);
+    expect(summary.confirmedRegistrationPaise).toBe(2000000);
+    expect(summary.receivedRegistrationPaise).toBe(2000000);
+  });
+});

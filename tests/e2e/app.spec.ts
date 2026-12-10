@@ -188,7 +188,11 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
   await invDialog.getByLabel("Email", { exact: true }).fill(revEmail);
   await invDialog.getByLabel("Hospitality Lead", { exact: true }).check();
   await invDialog.getByRole("button", { name: "Create invitation" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Share this link privately" }),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Close dialog" }).click();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
 
   await page.getByRole("button", { name: /Invitations/ }).click();
   const row = page.locator("tr", { hasText: revEmail });
@@ -257,6 +261,50 @@ test("manages spreadsheet import preview, confirmation, batch history, and safe 
   await expect(rollbackDialog).not.toBeVisible();
   await expect(batchRow.getByText("Rolled back")).toBeVisible();
   await expect(page.getByText("import rolled back")).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+});
+test("displays financial KPIs, Recharts analytics, budget variance columns, and fixed funding/expense UIs", async ({
+  page,
+}) => {
+  await expect(page.getByText("BUDGET & EXPENSE CONTROL")).toBeVisible();
+  await expect(page.getByText("SPONSORSHIP & CONFIRMED FUNDING")).toBeVisible();
+  await expect(page.getByText("Confirmed university support")).toBeVisible();
+  await expect(page.getByText("Confirmed registration revenue")).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Budget allocation by category chart" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("region", {
+      name: "Planned versus actual expenses chart",
+    }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Budget & Expenses", exact: true }).click();
+  await expect(page.getByRole("columnheader", { name: "Committed" })).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "Remaining" })).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "Variance" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Actual expenses", exact: true }).click();
+  const expenseStatus = page.getByLabel("Filter status");
+  await expect(expenseStatus.locator("option", { hasText: "Paid" })).toHaveCount(1);
+  await expect(expenseStatus.locator("option", { hasText: "Pending" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Funding sources", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Add funding source", exact: true }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Sponsorship CRM", exact: true }).click();
+  await expect(page.getByText("Pending receivables")).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Sponsorship pipeline by stage chart" }),
+  ).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
   expect(

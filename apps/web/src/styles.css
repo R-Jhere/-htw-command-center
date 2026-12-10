@@ -2528,3 +2528,20 @@ th {
 .import-checkbox input {
   flex-shrink: 0;
 }
+.finance-overview {
+  margin-bottom: 10px;
+}
+.finance-charts {
+  margin-bottom: 22px;
+}
+.chart-panel {
+  margin-bottom: 0;
+}
+.chart-box {
+  padding: 16px 16px 12px 4px;
+  min-width: 0;
+}
+.finance-dl {
+  padding: 20px;
+  margin-bottom: 0;
+}

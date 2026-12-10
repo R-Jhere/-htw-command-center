@@ -253,6 +253,305 @@ export function budgetTotals(projected: number[], contingencyBps: number) {
   const contingency = Math.round((subtotal * contingencyBps) / 10000);
   return { subtotal, contingency, total: subtotal + contingency };
 }
+export const sponsorStages = [
+  "Lead identified",
+  "Contact initiated",
+  "Discussion",
+  "Proposal sent",
+  "Negotiation",
+  "Agreement",
+  "Payment pending",
+  "Partially received",
+  "Received",
+  "Closed",
+  "Declined",
+] as const;
+export type SponsorPaymentLike = {
+  id?: string;
+  opportunityId?: string | null;
+  amountPaise: number;
+};
+export type SponsorOpportunityLike = {
+  id?: string;
+  contributionType: string;
+  requestedPaise: number;
+  committedPaise: number;
+  stage?: string;
+  payments?: SponsorPaymentLike[];
+};
+export type SponsorLike = {
+  contributionType: string;
+  requestedPaise: number;
+  committedPaise: number;
+  stage?: string;
+  payments?: SponsorPaymentLike[];
+  opportunities?: SponsorOpportunityLike[];
+  deliverables?: { status: string }[];
+};
+function uniquePayments(payments: SponsorPaymentLike[]) {
+  const seen = new Set<string>();
+  const result: SponsorPaymentLike[] = [];
+  for (const payment of payments) {
+    if (payment.id) {
+      if (seen.has(payment.id)) continue;
+      seen.add(payment.id);
+    }
+    result.push(payment);
+  }
+  return result;
+}
+export function sponsorMetrics(sponsor: SponsorLike) {
+  const opps = sponsor.opportunities || [];
+  let requestedPaise = 0;
+  let committedPaise = 0;
+  let inKindRequestedPaise = 0;
+  let inKindCommittedPaise = 0;
+  let hasInKind = false;
+  const cashOppIds = new Set<string>();
+  if (opps.length > 0) {
+    for (const opp of opps) {
+      if (opp.contributionType === "In-kind") {
+        hasInKind = true;
+        inKindRequestedPaise += opp.requestedPaise;
+        inKindCommittedPaise += opp.committedPaise;
+      } else {
+        requestedPaise += opp.requestedPaise;
+        committedPaise += opp.committedPaise;
+        if (opp.id) cashOppIds.add(opp.id);
+      }
+    }
+  } else if (sponsor.contributionType === "In-kind") {
+    hasInKind = true;
+    inKindRequestedPaise = sponsor.requestedPaise;
+    inKindCommittedPaise = sponsor.committedPaise;
+  } else {
+    requestedPaise = sponsor.requestedPaise;
+    committedPaise = sponsor.committedPaise;
+  }
+  const rawPayments =
+    sponsor.payments ?? opps.flatMap((o) => o.payments || []);
+  const payments = uniquePayments(rawPayments).filter((p) =>
+    opps.length > 0
+      ? !p.opportunityId || cashOppIds.has(p.opportunityId)
+      : sponsor.contributionType !== "In-kind",
+  );
+  const receivedPaise = payments.reduce((sum, p) => sum + p.amountPaise, 0);
+  const pendingReceivablesPaise = Math.max(0, committedPaise - receivedPaise);
+  const deliverables = sponsor.deliverables || [];
+  const deliverablesCompleted = deliverables.filter(
+    (d) => d.status === "Completed",
+  ).length;
+  return {
+    requestedPaise,
+    committedPaise,
+    receivedPaise,
+    pendingReceivablesPaise,
+    inKindRequestedPaise,
+    inKindCommittedPaise,
+    hasInKind,
+    deliverablesTotal: deliverables.length,
+    deliverablesCompleted,
+  };
+}
+export type BudgetCategoryLike = {
+  id: string;
+  name: string;
+  projectedPaise: number;
+  approvedPaise?: number | null;
+  status?: string;
+  derivedFrom?: string | null;
+};
+export type ExpenseLike = {
+  categoryId: string;
+  amountPaise: number;
+  status: string;
+};
+export function budgetCategorySummaries(
+  categories: BudgetCategoryLike[],
+  expenses: ExpenseLike[] | null | undefined,
+) {
+  return categories.map((category) => {
+    const categoryExpenses = expenses
+      ? expenses.filter((e) => e.categoryId === category.id)
+      : null;
+    const committedPaise = categoryExpenses
+      ? categoryExpenses
+          .filter((e) => e.status === "Approved")
+          .reduce((sum, e) => sum + e.amountPaise, 0)
+      : null;
+    const actualPaise = categoryExpenses
+      ? categoryExpenses
+          .filter((e) => e.status === "Paid")
+          .reduce((sum, e) => sum + e.amountPaise, 0)
+      : null;
+    const pendingPaise = categoryExpenses
+      ? categoryExpenses
+          .filter((e) => e.status === "Submitted")
+          .reduce((sum, e) => sum + e.amountPaise, 0)
+      : null;
+    const remainingPaise =
+      actualPaise == null || committedPaise == null
+        ? null
+        : category.projectedPaise - actualPaise - committedPaise;
+    const variancePaise =
+      actualPaise == null ? null : actualPaise - category.projectedPaise;
+    return {
+      ...category,
+      committedPaise,
+      actualPaise,
+      pendingPaise,
+      remainingPaise,
+      variancePaise,
+    };
+  });
+}
+export function summarizeFinancials(input: {
+  event: {
+    finalistTeams: number;
+    teamSize: number;
+    feePaise: number;
+    universityPaise: number;
+    sponsorshipTargetPaise: number;
+    contingencyBps: number;
+  };
+  budget?: BudgetCategoryLike[] | null;
+  expenses?: ExpenseLike[] | null;
+  sponsors?: SponsorLike[] | null;
+  funding?:
+    | {
+        name: string;
+        expectedPaise: number;
+        confirmedPaise: number;
+        receivedPaise: number;
+        status: string;
+      }[]
+    | null;
+}) {
+  const { event, budget, expenses, sponsors, funding } = input;
+  const registration = event.finalistTeams * event.teamSize * event.feePaise;
+  const baseBudget = budget
+    ? budgetTotals(
+        budget.map((b) => b.projectedPaise),
+        event.contingencyBps,
+      )
+    : null;
+  const approvedBudgetPaise = budget
+    ? budget.reduce((sum, b) => sum + (b.approvedPaise ?? 0), 0)
+    : null;
+  const approvedCategoriesCount = budget
+    ? budget.filter((b) => b.approvedPaise != null).length
+    : null;
+  const actualExpenses = expenses
+    ? expenses
+        .filter((e) => e.status === "Paid")
+        .reduce((sum, e) => sum + e.amountPaise, 0)
+    : null;
+  const committedExpenses = expenses
+    ? expenses
+        .filter((e) => e.status === "Approved")
+        .reduce((sum, e) => sum + e.amountPaise, 0)
+    : null;
+  const pendingExpenses = expenses
+    ? expenses
+        .filter((e) => e.status === "Submitted")
+        .reduce((sum, e) => sum + e.amountPaise, 0)
+    : null;
+  const remainingBudgetPaise =
+    baseBudget && actualExpenses != null && committedExpenses != null
+      ? baseBudget.total - actualExpenses - committedExpenses
+      : null;
+  const remainingAfterActualPaise =
+    baseBudget && actualExpenses != null
+      ? baseBudget.total - actualExpenses
+      : null;
+  const budgetVariancePaise =
+    baseBudget && actualExpenses != null
+      ? actualExpenses - baseBudget.total
+      : null;
+  const sponsorRows = sponsors ? sponsors.map(sponsorMetrics) : null;
+  const sponsorshipRequested = sponsorRows
+    ? sponsorRows.reduce((sum, s) => sum + s.requestedPaise, 0)
+    : null;
+  const sponsorshipCommitted = sponsorRows
+    ? sponsorRows.reduce((sum, s) => sum + s.committedPaise, 0)
+    : null;
+  const sponsorshipReceived = sponsorRows
+    ? sponsorRows.reduce((sum, s) => sum + s.receivedPaise, 0)
+    : null;
+  const sponsorshipPendingReceivables = sponsorRows
+    ? sponsorRows.reduce((sum, s) => sum + s.pendingReceivablesPaise, 0)
+    : null;
+  const inKindCount = sponsorRows
+    ? sponsorRows.filter((s) => s.hasInKind).length
+    : null;
+  const inKindRequested = sponsorRows
+    ? sponsorRows.reduce((sum, s) => sum + s.inKindRequestedPaise, 0)
+    : null;
+  const inKindCommitted = sponsorRows
+    ? sponsorRows.reduce((sum, s) => sum + s.inKindCommittedPaise, 0)
+    : null;
+  const isUniversity = (name: string) => /universit|institution|gehu/i.test(name);
+  const isRegistration = (name: string) => /registrat|ticket|fee/i.test(name);
+  const fundingExpectedPaise = funding
+    ? funding.reduce((sum, f) => sum + f.expectedPaise, 0)
+    : null;
+  const fundingConfirmedPaise = funding
+    ? funding.reduce((sum, f) => sum + f.confirmedPaise, 0)
+    : null;
+  const fundingReceivedPaise = funding
+    ? funding.reduce((sum, f) => sum + f.receivedPaise, 0)
+    : null;
+  const confirmedUniversityPaise = funding
+    ? funding
+        .filter((f) => isUniversity(f.name))
+        .reduce((sum, f) => sum + f.confirmedPaise, 0)
+    : null;
+  const receivedUniversityPaise = funding
+    ? funding
+        .filter((f) => isUniversity(f.name))
+        .reduce((sum, f) => sum + f.receivedPaise, 0)
+    : null;
+  const confirmedRegistrationPaise = funding
+    ? funding
+        .filter((f) => isRegistration(f.name))
+        .reduce((sum, f) => sum + f.confirmedPaise, 0)
+    : null;
+  const receivedRegistrationPaise = funding
+    ? funding
+        .filter((f) => isRegistration(f.name))
+        .reduce((sum, f) => sum + f.receivedPaise, 0)
+    : null;
+  return {
+    subtotal: baseBudget?.subtotal ?? null,
+    contingency: baseBudget?.contingency ?? null,
+    total: baseBudget?.total ?? null,
+    approvedBudgetPaise,
+    approvedCategoriesCount,
+    registration,
+    projectedUniversityPaise: event.universityPaise,
+    sponsorshipTargetPaise: event.sponsorshipTargetPaise,
+    actualExpenses,
+    committedExpenses,
+    pendingExpenses,
+    remainingBudgetPaise,
+    remainingAfterActualPaise,
+    budgetVariancePaise,
+    sponsorshipRequested,
+    sponsorshipCommitted,
+    sponsorshipReceived,
+    sponsorshipPendingReceivables,
+    inKindCount,
+    inKindRequested,
+    inKindCommitted,
+    fundingExpectedPaise,
+    fundingConfirmedPaise,
+    fundingReceivedPaise,
+    confirmedUniversityPaise,
+    receivedUniversityPaise,
+    confirmedRegistrationPaise,
+    receivedRegistrationPaise,
+  };
+}
 export function csv(rows: Record<string, unknown>[]) {
   if (!rows.length) return "";
   const keys = Object.keys(rows[0]);

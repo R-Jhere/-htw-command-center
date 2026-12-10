@@ -1,47 +1,32 @@
-import React, { useState, useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import React from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
-  LayoutDashboard,
-  Zap,
-  Settings2,
-  Users,
-  UserRound,
-  CheckSquare,
+  Banknote,
   CalendarDays,
-  Handshake,
-  Wallet,
-  Package,
-  Trophy,
-  ShieldCheck,
-  FolderOpen,
-  BarChart3,
-  KeyRound,
-  History,
-  LogOut,
-  Plus,
-  Search,
-  X,
-  Menu,
-  ArrowUpRight,
+  CheckCircle2,
+  CheckSquare,
   ChevronRight,
   CircleHelp,
+  Coins,
+  Handshake,
+  Receipt,
+  ShieldCheck,
   Snowflake,
-  Check,
-  Download,
-  Bell,
-  Command,
-  AlertTriangle,
+  TrendingUp,
+  Users,
+  Wallet,
+  Zap,
 } from "lucide-react";
+import { progress } from "../../../../packages/shared/domain";
+import { api, money, shortDate, today } from "../lib/api";
+import { Badge, Empty, ErrorBox } from "../components/ui";
 import {
-  scope,
-  roles,
-  phases,
-  taskStatuses,
-  inventoryTotals,
-  progress,
-} from "../../../../packages/shared/domain";
-import { api, qc, money, shortDate, today } from "../lib/api";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+  BudgetAllocationChart,
+  FundingSourcesChart,
+  PlannedVsActualChart,
+  SponsorshipCashChart,
+  SponsorshipPipelineChart,
+} from "./Analytics";
 export function Dashboard({
   eventId,
   go,
@@ -217,11 +202,11 @@ export function Dashboard({
           color="blue"
           onClick={() => go("settings")}
         />
-        {d.financial && (
+        {d.financial?.total != null && (
           <Stat
-            title="Estimated budget"
+            title="Planned budget"
             value={money(d.financial.total)}
-            detail={`Includes ${event.contingencyBps / 100}% contingency`}
+            detail={`Approved caps: ${money(d.financial.approvedBudgetPaise ?? 0)}`}
             icon={Wallet}
             color="yellow"
             onClick={() => go("budget")}
@@ -313,7 +298,7 @@ export function Dashboard({
           )}
         </div>
         <div>
-          {d.financial && (
+          {d.financial && d.financial.total != null && (
             <section className="panel">
               <PanelTitle
                 title="Funding outlook"
@@ -384,6 +369,14 @@ export function Dashboard({
                     : money(d.financial.sponsorshipReceived)}
                 </strong>
               </div>
+              <div className="cash-foot">
+                <span>Confirmed funding sources</span>
+                <strong>
+                  {d.financial.fundingConfirmedPaise == null
+                    ? "Restricted"
+                    : money(d.financial.fundingConfirmedPaise)}
+                </strong>
+              </div>
             </section>
           )}
           <section className="attention-card">
@@ -414,6 +407,152 @@ export function Dashboard({
           </div>
         </div>
       </div>
+      {d.financial && (
+        <>
+          {(d.financial.total != null || d.financial.actualExpenses != null) && (
+            <>
+              <div className="section-label">
+                <span>BUDGET & EXPENSE CONTROL</span>
+                <span className="muted">
+                  Paid expenses count as actual; approved unpaid count as
+                  committed
+                </span>
+              </div>
+              <div className="stats-grid">
+                <Stat
+                  title="Approved budget caps"
+                  value={
+                    d.financial.approvedBudgetPaise == null
+                      ? "Restricted"
+                      : money(d.financial.approvedBudgetPaise)
+                  }
+                  detail={`Planned incl. contingency: ${d.financial.total == null ? "Restricted" : money(d.financial.total)}`}
+                  icon={Wallet}
+                  color="blue"
+                  onClick={() => go("budget")}
+                />
+                <Stat
+                  title="Committed expenses"
+                  value={
+                    d.financial.committedExpenses == null
+                      ? "Restricted"
+                      : money(d.financial.committedExpenses)
+                  }
+                  detail="Approved expenses awaiting payment"
+                  icon={Receipt}
+                  color="yellow"
+                  onClick={() => go("budget")}
+                />
+                <Stat
+                  title="Actual paid expenses"
+                  value={
+                    d.financial.actualExpenses == null
+                      ? "Restricted"
+                      : money(d.financial.actualExpenses)
+                  }
+                  detail="Paid expenses only"
+                  icon={Banknote}
+                  color="pink"
+                  onClick={() => go("budget")}
+                />
+                <Stat
+                  title="Remaining budget"
+                  value={
+                    d.financial.remainingBudgetPaise == null
+                      ? "Restricted"
+                      : money(d.financial.remainingBudgetPaise)
+                  }
+                  detail="Planned total minus paid & committed"
+                  icon={TrendingUp}
+                  color="lime"
+                  onClick={() => go("budget")}
+                />
+              </div>
+            </>
+          )}
+          {(d.sponsors || d.funding) && (
+            <>
+              <div className="section-label">
+                <span>SPONSORSHIP & CONFIRMED FUNDING</span>
+                <span className="muted">
+                  Confirmed records only — targets and assumptions stay separate
+                </span>
+              </div>
+              <div className="stats-grid">
+                <Stat
+                  title="Sponsorship target & ask"
+                  value={money(d.financial.sponsorshipTargetPaise)}
+                  detail={`Cash requested: ${d.financial.sponsorshipRequested == null ? "Restricted" : money(d.financial.sponsorshipRequested)}`}
+                  icon={Handshake}
+                  color="blue"
+                  onClick={() => go("sponsors")}
+                />
+                <Stat
+                  title="Sponsorship cash received"
+                  value={
+                    d.financial.sponsorshipReceived == null
+                      ? "Restricted"
+                      : money(d.financial.sponsorshipReceived)
+                  }
+                  detail={`Committed: ${d.financial.sponsorshipCommitted == null ? "Restricted" : money(d.financial.sponsorshipCommitted)} · Receivables: ${d.financial.sponsorshipPendingReceivables == null ? "Restricted" : money(d.financial.sponsorshipPendingReceivables)}`}
+                  icon={Coins}
+                  color="lime"
+                  onClick={() => go("sponsors")}
+                />
+                <Stat
+                  title="Confirmed university support"
+                  value={
+                    d.financial.confirmedUniversityPaise == null
+                      ? "Restricted"
+                      : money(d.financial.confirmedUniversityPaise)
+                  }
+                  detail={`Unconfirmed assumption: ${money(event.universityPaise)}`}
+                  icon={CheckCircle2}
+                  color="yellow"
+                  onClick={() => go("budget")}
+                />
+                <Stat
+                  title="Confirmed registration revenue"
+                  value={
+                    d.financial.confirmedRegistrationPaise == null
+                      ? "Restricted"
+                      : money(d.financial.confirmedRegistrationPaise)
+                  }
+                  detail={`Projected revenue: ${money(d.financial.registration)}`}
+                  icon={CheckCircle2}
+                  color="pink"
+                  onClick={() => go("budget")}
+                />
+              </div>
+            </>
+          )}
+          <div className="section-label">
+            <span>FINANCIAL ANALYTICS</span>
+            <span className="muted">Live database visualizations</span>
+          </div>
+          <div className="two-col finance-charts">
+            {d.budget && (
+              <>
+                <BudgetAllocationChart categories={d.budget} />
+                <PlannedVsActualChart
+                  categories={d.budget}
+                  expenses={d.expenses}
+                />
+              </>
+            )}
+            {d.sponsors && (
+              <>
+                <SponsorshipPipelineChart sponsors={d.sponsors} />
+                <SponsorshipCashChart
+                  targetPaise={event.sponsorshipTargetPaise}
+                  sponsors={d.sponsors}
+                />
+              </>
+            )}
+            {d.funding && <FundingSourcesChart funding={d.funding} />}
+          </div>
+        </>
+      )}
     </>
   );
 }

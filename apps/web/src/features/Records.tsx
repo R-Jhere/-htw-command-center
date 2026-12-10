@@ -38,12 +38,18 @@ import {
   phases,
   taskStatuses,
   inventoryTotals,
+  budgetCategorySummaries,
+  sponsorMetrics,
   progress,
   parseRupees,
 } from "../../../../packages/shared/domain";
 import { api, apiAll, qc, money, shortDate, today } from "../lib/api";
 import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
-import {RecordTools} from "./RecordTools";
+import {
+  BudgetFinanceOverview,
+  SponsorshipFinanceOverview,
+} from "./Analytics";
+import { RecordTools } from "./RecordTools";
 export type Field = {
   choices?: {value:string;label:string}[];
   key: string;
@@ -209,21 +215,28 @@ export const columns: Record<string, [string, string][]> = {
   ],
   sponsors: [
     ["name", "Organization"],
-    ["package", "Package"],
+    ["contributionSummary", "Type / Package"],
     ["requestedPaise", "Requested"],
     ["committedPaise", "Committed"],
     ["receivedPaise", "Received"],
+    ["pendingReceivablesPaise", "Pending"],
+    ["deliverablesSummary", "Deliverables"],
     ["stage", "Stage"],
   ],
   budget: [
     ["name", "Category"],
-    ["projectedPaise", "Projected"],
+    ["projectedPaise", "Planned"],
     ["approvedPaise", "Approved"],
+    ["committedPaise", "Committed"],
+    ["actualPaise", "Actual"],
+    ["remainingPaise", "Remaining"],
+    ["variancePaise", "Variance"],
     ["status", "Status"],
   ],
   expenses: [
     ["description", "Expense"],
-    ["vendor", "Vendor"],
+    ["categoryName", "Category"],
+    ["vendorDisplay", "Vendor"],
     ["amountPaise", "Amount"],
     ["status", "Status"],
     ["paymentDate", "Paid on"],
@@ -298,6 +311,7 @@ export function Records({
   });
   const [query, setQuery] = useState(""),
     [status, setStatus] = useState("All statuses"),
+    [sortBy, setSortBy] = useState("default"),
     [page, setPage] = useState(1),
     [view, setView] = useState("Table"),
     [editor, setEditor] = useState<any>(undefined),
@@ -305,6 +319,11 @@ export function Records({
     [action, setAction] = useState<any>(null),
     [error, setError] = useState("");
   const base = `/events/${eventId}`;
+  const expensesForBudgetQuery = useQuery({
+    queryKey: ["event", eventId, "budgetExpenses"],
+    queryFn: () => apiAll(`${base}/expenses`),
+    enabled: module === "budget" && !!scope(access, "expenses", "view"),
+  });
   const q = useQuery({
     queryKey: [
       "event",
@@ -321,20 +340,51 @@ export function Records({
         `${base}/${module}?q=${encodeURIComponent(query)}&page=${page}&limit=50&status=${status === "All statuses" ? "" : encodeURIComponent(status)}&mine=${view === "My tasks"}&departmentId=${departmentFilter}`,
       ),
   });
-  const data = (q.data?.items || []).map((r: any) =>
-    module === "inventory"
-      ? { ...r, ...inventoryTotals(r) }
-      : module === "sponsors"
-        ? {
-            ...r,
-            receivedPaise: r.payments.reduce(
-              (s: number, p: any) => s + p.amountPaise,
-              0,
-            ),
-          }
-        : r,
-  );
-  const items = data
+  const rawItems = q.data?.items || [];
+  const budgetSummaries =
+    module === "budget"
+      ? budgetCategorySummaries(
+          rawItems,
+          scope(access, "expenses", "view")
+            ? expensesForBudgetQuery.data?.items || []
+            : null,
+        )
+      : [];
+  const data = rawItems.map((r: any, idx: number) => {
+    if (module === "inventory") return { ...r, ...inventoryTotals(r) };
+    if (module === "budget") return { ...r, ...budgetSummaries[idx] };
+    if (module === "expenses")
+      return {
+        ...r,
+        categoryName: r.category?.name || "",
+        vendorDisplay: r.vendorRecord?.name || r.vendor || "",
+      };
+    if (module === "sponsors") {
+      const m = sponsorMetrics(r);
+      return {
+        ...r,
+        requestedPaise:
+          m.hasInKind && m.requestedPaise === 0
+            ? m.inKindRequestedPaise
+            : m.requestedPaise,
+        committedPaise:
+          m.hasInKind && m.committedPaise === 0
+            ? m.inKindCommittedPaise
+            : m.committedPaise,
+        receivedPaise: m.receivedPaise,
+        pendingReceivablesPaise: m.pendingReceivablesPaise,
+        contributionSummary:
+          r.contributionType === "In-kind"
+            ? `In-kind${r.package ? " · " + r.package : ""}`
+            : r.package || r.contributionType,
+        deliverablesSummary: m.deliverablesTotal
+          ? `${m.deliverablesCompleted}/${m.deliverablesTotal}`
+          : "",
+      };
+    }
+    return r;
+  });
+  const filtered = data
     .filter(
       (r: any) =>
         status === "All statuses" || r.status === status || r.stage === status,
@@ -342,6 +392,70 @@ export function Records({
     .filter(
       (r: any) => view !== "My tasks" || r.assignedUserId === access.userId,
     );
+  const items = [...filtered].sort((a: any, b: any) => {
+    if (sortBy === "planned-desc") return b.projectedPaise - a.projectedPaise;
+    if (sortBy === "actual-desc")
+      return (b.actualPaise ?? 0) - (a.actualPaise ?? 0);
+    if (sortBy === "remaining-asc")
+      return (a.remainingPaise ?? 0) - (b.remainingPaise ?? 0);
+    if (sortBy === "amount-desc") return b.amountPaise - a.amountPaise;
+    if (sortBy === "amount-asc") return a.amountPaise - b.amountPaise;
+    if (sortBy === "paid-desc")
+      return (b.paymentDate || "").localeCompare(a.paymentDate || "");
+    if (sortBy === "committed-desc")
+      return (b.committedPaise ?? 0) - (a.committedPaise ?? 0);
+    if (sortBy === "received-desc")
+      return (b.receivedPaise ?? 0) - (a.receivedPaise ?? 0);
+    if (sortBy === "pending-desc")
+      return (b.pendingReceivablesPaise ?? 0) - (a.pendingReceivablesPaise ?? 0);
+    return 0;
+  });
+  const singularLabel =
+    (
+      {
+        inventory: "item",
+        prizes: "award",
+        budget: "category",
+        approvals: "request",
+        expenses: "expense",
+        funding: "funding source",
+        sponsors: "sponsor",
+        packages: "package",
+        vendors: "vendor",
+        departments: "department",
+        volunteers: "volunteer",
+        tasks: "task",
+        documents: "document",
+      } as Record<string, string>
+    )[module] || module.slice(0, -1);
+  const statusOptions =
+    module === "approvals"
+      ? ["Pending", "Updated", "Approved", "Rejected"]
+      : module === "expenses"
+        ? ["Draft", "Submitted", "Approved", "Paid", "Rejected", "Cancelled"]
+        : fieldSets[module]?.find(
+            (f) => f.key === "status" || f.key === "stage",
+          )?.options || [];
+  const sortOptions: Record<string, [string, string][]> = {
+    budget: [
+      ["default", "Sort: Default"],
+      ["planned-desc", "Planned (high-low)"],
+      ["actual-desc", "Actual (high-low)"],
+      ["remaining-asc", "Remaining (low-high)"],
+    ],
+    expenses: [
+      ["default", "Sort: Default"],
+      ["amount-desc", "Amount (high-low)"],
+      ["amount-asc", "Amount (low-high)"],
+      ["paid-desc", "Paid date (newest)"],
+    ],
+    sponsors: [
+      ["default", "Sort: Default"],
+      ["committed-desc", "Committed (high-low)"],
+      ["received-desc", "Received (high-low)"],
+      ["pending-desc", "Pending (high-low)"],
+    ],
+  };
   const canEdit = !!scope(access, module, "edit"),
     canCreate = !!scope(access, module, "create");
   const save = async (values: any) => {
@@ -382,6 +496,7 @@ export function Records({
                   setSub(m);
                   setPage(1);
                   setStatus("All statuses");
+                  setSortBy("default");
                 }}
                 key={m}
               >
@@ -389,6 +504,20 @@ export function Records({
               </button>
             ))}
         </div>
+      )}
+      {baseModule === "budget" && (
+        <BudgetFinanceOverview
+          eventId={eventId}
+          access={access}
+          activeSub={module}
+        />
+      )}
+      {baseModule === "sponsors" && (
+        <SponsorshipFinanceOverview
+          eventId={eventId}
+          access={access}
+          activeSub={module}
+        />
       )}
       {module === "budget" && (
         <div className="notice">
@@ -455,21 +584,21 @@ export function Records({
                 }}
               >
                 <option>All statuses</option>
-                {(
-                  fieldSets[module]?.find(
-                    (f) => f.key === "status" || f.key === "stage",
-                  )?.options || [
-                    "Pending",
-                    "Updated",
-                    "Approved",
-                    "Rejected",
-                    "Draft",
-                    "Submitted",
-                    "Paid",
-                    "Cancelled",
-                  ]
-                ).map((s: any) => (
+                {statusOptions.map((s: any) => (
                   <option key={s}>{s}</option>
+                ))}
+              </select>
+            )}
+            {sortOptions[module] && (
+              <select
+                aria-label="Sort records"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+              >
+                {sortOptions[module].map(([val, label]) => (
+                  <option key={val} value={val}>
+                    {label}
+                  </option>
                 ))}
               </select>
             )}
@@ -484,18 +613,7 @@ export function Records({
                 <Plus size={17} />
                 {module === "documents"
                   ? "Upload document"
-                  : "Add " +
-                    (module === "inventory"
-                      ? "item"
-                      : module === "prizes"
-                        ? "award"
-                        : module === "budget"
-                          ? "category"
-                          : module === "approvals"
-                            ? "request"
-                            : module === "expenses"
-                              ? "expense"
-                              : module.slice(0, -1))}
+                  : "Add " + singularLabel}
               </button>
             )}
           </div>
@@ -528,7 +646,11 @@ export function Records({
                 ? "Your source workbook has no sponsor companies. Add your first real lead to start the pipeline."
                 : module === "volunteers"
                   ? "No volunteer identities have been imported. Add a person when their details are confirmed."
-                  : undefined
+                  : module === "expenses"
+                    ? "No expenses recorded yet. Planned budget categories remain estimates until actual expenses are paid."
+                    : module === "funding"
+                      ? "No confirmed funding sources recorded yet. Event Settings assumptions remain unconfirmed projections."
+                      : undefined
             }
           />
         ) : view === "Board" && module === "tasks" ? (
@@ -626,16 +748,7 @@ export function Records({
           />
         ) : (
           <FormModal
-            title={
-              (editor ? "Edit " : "New ") +
-              (module === "inventory"
-                ? "item"
-                : module === "budget"
-                  ? "category"
-                  : module === "prizes"
-                    ? "award"
-                    : module.slice(0, -1))
-            }
+            title={(editor ? "Edit " : "New ") + singularLabel}
             fields={
               module === "tasks" && ["own","assigned"].includes(String(scope(access, module, "edit")))
                 ? (fieldSets[module] || []).filter((f) =>

@@ -750,6 +750,230 @@ describe.skipIf(!enabled)(
       expect(reimportPreview.status).toBe(200);
       expect(reimportPreview.body.errors).toEqual([]);
     });
+    it("computes dashboard & report financials accurately across expenses, opportunities, in-kind sponsors, and funding", async () => {
+      const finEvent = await db.event.create({
+        data: {
+          name: "Financial analytics test event",
+          theme: "Analytics",
+          format: "Offline",
+          startDate: "2027-02-26",
+          endDate: "2027-02-28",
+          finalistTeams: 50,
+          teamSize: 4,
+          feePaise: 50000,
+          universityPaise: 15000000,
+          sponsorshipTargetPaise: 25000000,
+          contingencyBps: 1000,
+        },
+      });
+      const superAdminUser = await db.user.findFirstOrThrow({
+        where: {
+          memberships: { some: { eventId, roles: { has: "Super Admin" } } },
+        },
+      });
+      await db.membership.create({
+        data: {
+          eventId: finEvent.id,
+          userId: superAdminUser.id,
+          roles: ["Super Admin"],
+          departmentIds: [],
+        },
+      });
+      const fBase = `/api/v1/events/${finEvent.id}`;
+
+      const cat = await admin
+        .post(fBase + "/budget")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Food and refreshments",
+          projectedPaise: 7500000,
+          approvedPaise: 7000000,
+          status: "Approved",
+          notes: "",
+        });
+      expect(cat.status).toBe(201);
+
+      const vendor = await admin
+        .post(fBase + "/vendors")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ name: "Dipmala Catering", notes: "" });
+      expect(vendor.status).toBe(201);
+
+      const paidExp = await admin
+        .post(fBase + "/expenses")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          description: "Advance catering",
+          categoryId: cat.body.id,
+          amountPaise: 2000000,
+          vendorId: vendor.body.id,
+        });
+      expect(paidExp.status).toBe(201);
+      for (const s of ["Submitted", "Approved"]) {
+        await admin
+          .post(`${fBase}/expenses/${paidExp.body.id}/transition`)
+          .set("Origin", origin)
+          .set("X-CSRF-Token", adminCsrf)
+          .send({ status: s });
+      }
+      await admin
+        .post(`${fBase}/expenses/${paidExp.body.id}/transition`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ status: "Paid", paymentDate: "2026-12-10" });
+
+      const committedExp = await admin
+        .post(fBase + "/expenses")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          description: "Final catering commitment",
+          categoryId: cat.body.id,
+          amountPaise: 1500000,
+          vendorId: vendor.body.id,
+        });
+      for (const s of ["Submitted", "Approved"]) {
+        await admin
+          .post(`${fBase}/expenses/${committedExp.body.id}/transition`)
+          .set("Origin", origin)
+          .set("X-CSRF-Token", adminCsrf)
+          .send({ status: s });
+      }
+
+      const expList = await admin.get(fBase + "/expenses");
+      expect(expList.status).toBe(200);
+      expect(expList.body.items[0].vendorRecord.name).toBe("Dipmala Catering");
+      expect(expList.body.items[0].category.name).toBe("Food and refreshments");
+
+      const cashSponsor = await admin
+        .post(fBase + "/sponsors")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Acme Tech",
+          requestedPaise: 0,
+          committedPaise: 0,
+          contributionType: "Cash",
+          stage: "Agreement",
+          notes: "",
+        });
+      expect(cashSponsor.status).toBe(201);
+
+      const opp = await admin
+        .post(`${fBase}/sponsors/${cashSponsor.body.id}/opportunities`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Gold Package",
+          package: "Gold Sponsor",
+          requestedPaise: 5000000,
+          committedPaise: 5000000,
+          contributionType: "Cash",
+          stage: "Partially received",
+          notes: "",
+        });
+      expect(opp.status).toBe(201);
+
+      const pay1 = await admin
+        .post(`${fBase}/sponsors/${cashSponsor.body.id}/payments`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          amountPaise: 1500000,
+          receivedAt: "2026-12-10",
+          reference: "UTR-1",
+          opportunityId: opp.body.id,
+          idempotencyKey: randomUUID(),
+        });
+      expect(pay1.status).toBe(201);
+      const pay2 = await admin
+        .post(`${fBase}/sponsors/${cashSponsor.body.id}/payments`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          amountPaise: 1000000,
+          receivedAt: "2026-12-10",
+          reference: "UTR-2",
+          opportunityId: opp.body.id,
+          idempotencyKey: randomUUID(),
+        });
+      expect(pay2.status).toBe(201);
+
+      const inKindSponsor = await admin
+        .post(fBase + "/sponsors")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Community Swag Partner",
+          requestedPaise: 3000000,
+          committedPaise: 3000000,
+          contributionType: "In-kind",
+          stage: "Agreement",
+          notes: "Swag vouchers",
+        });
+      expect(inKindSponsor.status).toBe(201);
+
+      const uniFunding = await admin
+        .post(fBase + "/funding")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "University Support",
+          expectedPaise: 15000000,
+          confirmedPaise: 10000000,
+          status: "Confirmed",
+        });
+      expect(uniFunding.status).toBe(201);
+      const receipt = await admin
+        .post(`${fBase}/funding/${uniFunding.body.id}/receipts`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          amountPaise: 4000000,
+          receivedAt: "2026-12-10",
+          reference: "UNI-TRN-1",
+          idempotencyKey: randomUUID(),
+        });
+      expect(receipt.status).toBe(201);
+
+      const dash = await admin.get(fBase + "/dashboard");
+      expect(dash.status).toBe(200);
+      expect(dash.body.financial).toMatchObject({
+        subtotal: 7500000,
+        contingency: 750000,
+        total: 8250000,
+        approvedBudgetPaise: 7000000,
+        actualExpenses: 2000000,
+        committedExpenses: 1500000,
+        remainingBudgetPaise: 4750000,
+        sponsorshipRequested: 5000000,
+        sponsorshipCommitted: 5000000,
+        sponsorshipReceived: 2500000,
+        sponsorshipPendingReceivables: 2500000,
+        inKindCount: 1,
+        inKindCommitted: 3000000,
+        confirmedUniversityPaise: 10000000,
+        receivedUniversityPaise: 4000000,
+        confirmedRegistrationPaise: 0,
+      });
+
+      const budgetReport = await admin.get(
+        fBase + "/reports/budget-summary?format=json",
+      );
+      expect(budgetReport.status).toBe(200);
+      expect(budgetReport.body.items[0]).toMatchObject({
+        category: "Food and refreshments",
+        projectedPaise: 7500000,
+        approvedPaise: 7000000,
+        committedPaise: 1500000,
+        actualPaise: 2000000,
+        remainingPaise: 4000000,
+        variancePaise: -5500000,
+      });
+    });
     it("supports one-time invitations, account activation and session revocation", async () => {
       const invitation = await admin
         .post(base() + "/invitations")

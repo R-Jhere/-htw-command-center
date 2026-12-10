@@ -30,6 +30,9 @@ import {
   deadline,
   eventSchema,
   budgetTotals,
+  budgetCategorySummaries,
+  sponsorMetrics,
+  summarizeFinancials,
   inventoryTotals,
   progress,
   csv,
@@ -314,6 +317,10 @@ const includes: Record<string, any> = {
     contacts: true,
     opportunities: { include: { payments: true } },
   },
+  expenses: {
+    category: { select: { name: true } },
+    vendorRecord: { select: { name: true } },
+  },
   inventory: { movements: true, orders: true },
   approvals: { decisions: true },
   funding: { receipts: true },
@@ -466,6 +473,7 @@ router.get(
       "inventory",
       "approvals",
       "funding",
+      "packages",
     ])
       if (scope(req.access!, module, "view")) {
         const rows = await (db as any)[models[module]].findMany({
@@ -475,22 +483,18 @@ router.get(
         result[module] = rows.map((r: any) => sanitizeRecord(req, module, r));
       }
     if (result.tasks) result.taskProgress = progress(result.tasks);
-    if (result.budget) {
-      result.financial = {
-        ...budgetTotals(
-          result.budget.map((b: any) => b.projectedPaise),
-          event.contingencyBps,
-        ),
-        registration: event.finalistTeams * event.teamSize * event.feePaise,
-        actualExpenses:
-          result.expenses
-            ?.filter((e: any) => e.status === "Paid")
-            .reduce((s: number, e: any) => s + e.amountPaise, 0) ?? null,
-        sponsorshipReceived:
-          result.sponsors
-            ?.flatMap((s: any) => s.payments)
-            .reduce((s: number, p: any) => s + p.amountPaise, 0) ?? null,
-      };
+    if (
+      ["budget", "expenses", "sponsors", "funding"].some((m) =>
+        scope(req.access!, m, "view"),
+      )
+    ) {
+      result.financial = summarizeFinancials({
+        event,
+        budget: result.budget,
+        expenses: result.expenses,
+        sponsors: result.sponsors,
+        funding: result.funding,
+      });
     }
     res.json(result);
   }),
@@ -1282,26 +1286,15 @@ router.get(
         const expenses = scope(req.access!, "expenses", "view")
           ? await db.expense.findMany({ where: filter(req, "expenses") })
           : null;
-        rows = records.map((r: any) => {
-          const actual =
-            expenses
-              ?.filter((e) => e.categoryId === r.id && e.status === "Paid")
-              .reduce((s, e) => s + e.amountPaise, 0) ?? null;
-          return {
-            category: r.name,
-            projectedPaise: r.projectedPaise,
-            approvedPaise: r.approvedPaise,
-            committedPaise:
-              expenses
-                ?.filter(
-                  (e) => e.categoryId === r.id && e.status === "Approved",
-                )
-                .reduce((s, e) => s + e.amountPaise, 0) ?? null,
-            actualPaise: actual,
-            remainingPaise: actual == null ? null : r.projectedPaise - actual,
-            variancePaise: actual == null ? null : actual - r.projectedPaise,
-          };
-        });
+        rows = budgetCategorySummaries(records, expenses).map((r) => ({
+          category: r.name,
+          projectedPaise: r.projectedPaise,
+          approvedPaise: r.approvedPaise ?? null,
+          committedPaise: r.committedPaise,
+          actualPaise: r.actualPaise,
+          remainingPaise: r.remainingPaise,
+          variancePaise: r.variancePaise,
+        }));
       } else if (kind === "sponsorship-receipts")
         rows = records.flatMap((s: any) =>
           s.payments.map((p: any) => ({
@@ -1313,18 +1306,19 @@ router.get(
           })),
         );
       else if (kind === "sponsorship-pipeline")
-        rows = records.map((s: any) => ({
-          organization: s.name,
-          stage: s.stage,
-          type: s.contributionType,
-          requestedPaise: s.requestedPaise,
-          committedPaise: s.committedPaise,
-          receivedPaise: s.payments.reduce(
-            (n: number, p: any) => n + p.amountPaise,
-            0,
-          ),
-          followUp: s.followUp,
-        }));
+        rows = records.map((s: any) => {
+          const m = sponsorMetrics(s);
+          return {
+            organization: s.name,
+            stage: s.stage,
+            type: s.contributionType,
+            requestedPaise: m.requestedPaise,
+            committedPaise: m.committedPaise,
+            receivedPaise: m.receivedPaise,
+            pendingReceivablesPaise: m.pendingReceivablesPaise,
+            followUp: s.followUp,
+          };
+        });
       else if (kind === "department-staffing")
         rows = records.map((r: any) => ({
           department: r.name,
