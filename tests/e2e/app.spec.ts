@@ -336,3 +336,119 @@ test("mobile navigation is usable without page overflow", async ({ page }) => {
   await expect(page.getByRole("dialog")).toBeVisible();
   await page.getByRole("button", { name: "Close dialog" }).click();
 });
+test("clears optional dates, picks task dependencies and document links by name, inspects audit logs, and gates reports by role", async ({
+  page,
+  browser,
+}) => {
+  // 1. Optional date clearing + human-readable task dependency picker
+  await page.getByRole("button", { name: "Task Tracker", exact: true }).click();
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  let dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Task title").fill("B4 clearable date task");
+  await dialog.getByLabel("Fixed deadline").fill("2027-02-20");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Open B4 clearable date task" }).click();
+  await expect(page.getByRole("dialog").getByText("20 Feb").first()).toBeVisible();
+  await page.getByRole("button", { name: "Edit record" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Fixed deadline").fill("");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Open B4 clearable date task" }).click();
+  await expect(page.getByRole("dialog").getByText("20 Feb")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Add dependency" }).click();
+  const depDialog = page.getByRole("dialog").last();
+  const depSelect = depDialog.getByLabel("Depends on task");
+  const depOptionValue = await depSelect
+    .locator("option")
+    .filter({ hasText: "E2E rehearsal task" })
+    .first()
+    .getAttribute("value");
+  expect(depOptionValue).toBeTruthy();
+  await depSelect.selectOption(depOptionValue!);
+  await depDialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(depDialog).not.toBeVisible();
+  await page.getByRole("button", { name: "Open B4 clearable date task" }).click();
+  await expect(
+    page.getByRole("dialog").getByText("E2E rehearsal task").first(),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  // 2. Human-readable document link picker
+  await page.getByRole("button", { name: "Documents", exact: true }).click();
+  await page.getByRole("button", { name: "Upload document", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "b4-evidence.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("%PDF-1.4\n%%EOF"),
+  });
+  await dialog
+    .getByRole("button", { name: "Upload document", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Open b4-evidence.pdf" }).click();
+  await page.getByRole("button", { name: "Link to record", exact: true }).click();
+  const linkDialog = page.getByRole("dialog").last();
+  await linkDialog.getByLabel("Record section").selectOption("tasks");
+  await linkDialog.getByLabel("Filter linkable records").fill("B4 clearable");
+  const targetOption = await linkDialog
+    .getByLabel("Target record")
+    .locator("option")
+    .filter({ hasText: "B4 clearable date task" })
+    .first()
+    .getAttribute("value");
+  expect(targetOption).toBeTruthy();
+  await linkDialog.getByLabel("Target record").selectOption(targetOption!);
+  await linkDialog.getByRole("button", { name: "Link record", exact: true }).click();
+  await expect(linkDialog).not.toBeVisible();
+  await page.getByRole("button", { name: "Open b4-evidence.pdf" }).click();
+  await expect(
+    page.getByRole("dialog").getByText("B4 clearable date task"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  // 3. Audit Log search, filter, and detail inspection
+  await page.getByRole("button", { name: "Activity Log", exact: true }).click();
+  await page.getByLabel("Filter audit section").selectOption("tasks");
+  await page.getByLabel("Search audit log").fill("created");
+  const inspectBtn = page.getByRole("button", { name: "Inspect audit created" }).first();
+  await expect(inspectBtn).toBeVisible();
+  await inspectBtn.click();
+  await expect(page.getByRole("dialog").getByText("Audit entry")).toBeVisible();
+  await expect(page.getByRole("dialog").getByText("After", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  // 4. Reports sidebar visibility gated on export permission (Viewer cannot see Reports)
+  await page.getByRole("button", { name: "Users & Permissions", exact: true }).click();
+  await page.getByRole("button", { name: "Invite user" }).click();
+  dialog = page.getByRole("dialog");
+  const viewerEmail = `viewer-${Date.now()}@example.invalid`;
+  await dialog.getByLabel("Name", { exact: true }).fill("Invited Viewer");
+  await dialog.getByLabel("Email", { exact: true }).fill(viewerEmail);
+  await dialog.getByLabel("Viewer", { exact: true }).check();
+  await dialog.getByRole("button", { name: "Create invitation" }).click();
+  const viewerLink = await page.getByLabel("Activation link").inputValue();
+  const ctx = await browser.newContext();
+  const viewerPage = await ctx.newPage();
+  await viewerPage.goto(viewerLink);
+  await viewerPage.getByLabel("Password", { exact: true }).fill(credentials().password);
+  await viewerPage.getByRole("button", { name: "Activate account" }).click();
+  await expect(viewerPage.getByText("Your password is set.")).toBeVisible();
+  await viewerPage.getByRole("link", { name: "Continue to sign in" }).click();
+  await viewerPage.getByLabel("Email address").fill(viewerEmail);
+  await viewerPage.getByLabel("Password", { exact: true }).fill(credentials().password);
+  await viewerPage.getByRole("button", { name: "Enter command center" }).click();
+  await expect(
+    viewerPage.getByRole("heading", { name: "Mission control." }),
+  ).toBeVisible();
+  await expect(
+    viewerPage.getByRole("button", { name: "Reports", exact: true }),
+  ).toHaveCount(0);
+  await ctx.close();
+});

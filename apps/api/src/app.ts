@@ -114,6 +114,19 @@ const sanitizeRecord = (req: AuthRequest, module: string, item: any) => {
   }
   return item;
 };
+const redactAuditSecrets = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(redactAuditSecrets);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = /password|hash|token|secret|csrf/i.test(k)
+        ? "[REDACTED]"
+        : redactAuditSecrets(v);
+    }
+    return out;
+  }
+  return value;
+};
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 20,
@@ -309,7 +322,22 @@ const includes: Record<string, any> = {
   volunteers: {
     assignments: { include: { department: { select: { name: true } } } },
   },
-  tasks: { comments: true, dependencies: true },
+  tasks: {
+    comments: true,
+    dependencies: {
+      include: {
+        dependsOn: {
+          select: {
+            id: true,
+            title: true,
+            status: true,
+            deadline: true,
+            archived: true,
+          },
+        },
+      },
+    },
+  },
   sponsors: {
     payments: true,
     activities: true,
@@ -516,7 +544,8 @@ router.get(
         .max(100)
         .default(50)
         .parse(req.query.limit),
-      q = z.string().max(200).optional().parse(req.query.q);
+      q = z.string().max(200).optional().parse(req.query.q),
+      moduleFilter = z.string().max(50).optional().parse(req.query.module);
     const members = await db.membership.findMany({
       where: { eventId: req.eventId },
       select: { userId: true },
@@ -533,19 +562,21 @@ router.get(
             },
           ],
         },
+        ...(moduleFilter ? [{ module: moduleFilter }] : []),
         ...(q
           ? [
               {
                 OR: [
                   { action: { contains: q, mode: "insensitive" } },
                   { module: { contains: q, mode: "insensitive" } },
+                  { recordId: { contains: q, mode: "insensitive" } },
                 ],
               },
             ]
           : []),
       ],
     };
-    const [items, total] = await Promise.all([
+    const [rawItems, total] = await Promise.all([
       db.auditLog.findMany({
         where,
         orderBy: { createdAt: "desc" },
@@ -554,6 +585,26 @@ router.get(
       }),
       db.auditLog.count({ where }),
     ]);
+    const actorIds = [
+      ...new Set(rawItems.map((i) => i.actorId).filter(Boolean) as string[]),
+    ];
+    const actors = actorIds.length
+      ? await db.user.findMany({
+          where: { id: { in: actorIds } },
+          select: { id: true, name: true, email: true },
+        })
+      : [];
+    const actorMap = new Map(actors.map((u) => [u.id, u]));
+    const items = rawItems.map((item) => {
+      const actor = item.actorId ? actorMap.get(item.actorId) : null;
+      return {
+        ...item,
+        actorName: actor?.name || null,
+        actorEmail: actor?.email || null,
+        before: item.before ? redactAuditSecrets(item.before) : null,
+        after: item.after ? redactAuditSecrets(item.after) : null,
+      };
+    });
     res.json({ items, total, page, limit });
   }),
 );
@@ -812,7 +863,7 @@ router.post(
           "Rejected",
           "Cancelled",
         ]),
-        paymentDate: date.optional(),
+        paymentDate: date.nullable().optional(),
       })
       .parse(req.body);
     res.json(
@@ -1024,7 +1075,7 @@ router.post(
       .object({
         title: z.string().min(1).max(300),
         status: z.enum(["Not started", "In progress", "Completed"]),
-        dueDate: date.optional(),
+        dueDate: date.nullable().optional(),
       })
       .parse(req.body);
     const item = await record(req, "sponsors", String(req.params.id), "edit");
@@ -1101,7 +1152,7 @@ router.post(
       .object({
         quantity: z.number().int().positive().max(100000),
         supplier: z.string().min(1).max(200),
-        expectedDelivery: date.optional(),
+        expectedDelivery: date.nullable().optional(),
       })
       .parse(req.body);
     const item = await record(req, "inventory", String(req.params.id), "edit");
@@ -1449,8 +1500,57 @@ for (const [module, model] of Object.entries(models)) {
         }),
         (db as any)[model].count({ where }),
       ]);
+      let sanitized = items.map((i: any) => sanitizeRecord(req, module, i));
+      if (module === "documents" && sanitized.some((d: any) => d.links?.length)) {
+        const byModule = new Map<string, Set<string>>();
+        for (const doc of sanitized) {
+          for (const link of doc.links || []) {
+            if (!byModule.has(link.module)) byModule.set(link.module, new Set());
+            byModule.get(link.module)!.add(link.recordId);
+          }
+        }
+        const resolved = new Map<string, { title: string; archived: boolean }>();
+        for (const [linkMod, idSet] of byModule.entries()) {
+          if (!models[linkMod] || !scope(req.access!, linkMod, "view")) continue;
+          const ids = [...idSet];
+          const activeRows = await (db as any)[models[linkMod]].findMany({
+            where: { AND: [filter(req, linkMod), { id: { in: ids } }] },
+          });
+          for (const row of activeRows) {
+            resolved.set(`${linkMod}:${row.id}`, {
+              title: row.name || row.title || row.description || linkMod,
+              archived: false,
+            });
+          }
+          if (scope(req.access!, linkMod, "view") === "all") {
+            const missingIds = ids.filter((id) => !resolved.has(`${linkMod}:${id}`));
+            if (missingIds.length) {
+              const archivedRows = await (db as any)[models[linkMod]].findMany({
+                where: { eventId: req.eventId, id: { in: missingIds }, archived: true },
+              });
+              for (const row of archivedRows) {
+                resolved.set(`${linkMod}:${row.id}`, {
+                  title: row.name || row.title || row.description || linkMod,
+                  archived: true,
+                });
+              }
+            }
+          }
+        }
+        sanitized = sanitized.map((doc: any) => ({
+          ...doc,
+          links: (doc.links || []).map((link: any) => {
+            const match = resolved.get(`${link.module}:${link.recordId}`);
+            return {
+              ...link,
+              recordTitle: match?.title || null,
+              recordArchived: match?.archived || false,
+            };
+          }),
+        }));
+      }
       res.json({
-        items: items.map((i: any) => sanitizeRecord(req, module, i)),
+        items: sanitized,
         total,
         page,
         limit,

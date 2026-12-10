@@ -51,7 +51,8 @@ import {
 } from "./Analytics";
 import { RecordTools } from "./RecordTools";
 export type Field = {
-  choices?: {value:string;label:string}[];
+  choices?: { value: string; label: string }[];
+  excludeIds?: string[];
   key: string;
   label: string;
   type?: string;
@@ -69,7 +70,28 @@ export const fieldSets: Record<string, Field[]> = {
   funding: [f("name","Funding source","text",undefined,true),f("expectedPaise","Expected (₹)","money"),f("confirmedPaise","Confirmed (₹)","money"),f("status","Status","select",["Unconfirmed","Confirmed","Partially received","Received","Closed"])],
   vendors:[f("name","Vendor name","text",undefined,true),f("contactName","Contact person"),f("email","Email","email"),f("phone","Phone","tel"),f("notes","Notes","textarea")],
   packages:[f("name","Package name","text",undefined,true),f("targetPaise","Target (₹)","money"),f("quantityTarget","Quantity target","text",undefined,true),f("contributionType","Contribution type","select",["Cash","In-kind"])],
-  documents:[f("name","Document name","text",undefined,true),f("category","Category","text",undefined,true),f("departmentId","Access department","department")],
+  documents: [
+    f("name", "Document name", "text", undefined, true),
+    f(
+      "category",
+      "Category",
+      "select",
+      [
+        "Director proposals",
+        "Sponsorship decks",
+        "Sponsorship agreements",
+        "Vendor quotations",
+        "Invoices",
+        "Receipts",
+        "Permission letters",
+        "Rules and policies",
+        "Meeting notes",
+        "Event reports",
+      ],
+      true,
+    ),
+    f("departmentId", "Access department", "department"),
+  ],
   departments: [
     f("name", "Department name", "text", undefined, true),
     f("description", "Responsibilities", "textarea"),
@@ -840,7 +862,15 @@ export function Records({
                 <button
                   onClick={() =>
                     openAction("Add dependency", "dependencies", [
-                      f("dependsOnId", "Depends on task", "task"),
+                      {
+                        ...f("dependsOnId", "Depends on task", "task", undefined, true),
+                        excludeIds: [
+                          detail.id,
+                          ...(detail.dependencies || []).map(
+                            (d: any) => d.dependsOnId,
+                          ),
+                        ],
+                      },
                     ])
                   }
                 >
@@ -1223,7 +1253,15 @@ export function FormModal({
                       ? null
                       : raw;
           }
-          for(const field of fields)if(field.type==="date"&&data[field.key]===null)delete data[field.key];
+          for (const field of fields) {
+            if (
+              field.type === "date" &&
+              data[field.key] === null &&
+              !initial?.[field.key]
+            ) {
+              delete data[field.key];
+            }
+          }
             for (const key of [
             "payments",
             "comments",
@@ -1237,6 +1275,10 @@ export function FormModal({
             "decisions",
             "activities",
             "deliverables",
+            "category",
+            "vendorRecord",
+            "contacts",
+            "opportunities",
             "id",
             "eventId",
             "archived",
@@ -1254,16 +1296,23 @@ export function FormModal({
         <div className="form-grid">
           {fields.map((field) => {
             const value = initial?.[field.key];
-            const opts =
+            const optQuery =
               field.type === "department"
-                ? deps.data?.items
+                ? deps
                 : field.type === "category"
-                  ? cats.data?.items
+                  ? cats
                   : field.type === "task"
-                    ? tasks.data?.items
-                    : field.type === "vendor" ? vendors.data?.items : field.type === "user"
-                      ? users.data?.items
-                      : null;
+                    ? tasks
+                    : field.type === "vendor"
+                      ? vendors
+                      : field.type === "user"
+                        ? users
+                        : null;
+            const rawOpts = optQuery?.data?.items || null;
+            const opts =
+              rawOpts && field.excludeIds?.length
+                ? rawOpts.filter((r: any) => !field.excludeIds!.includes(r.id))
+                : rawOpts;
             return (
               <label
                 key={field.key}
@@ -1283,32 +1332,55 @@ export function FormModal({
                   ["department", "category", "task", "user", "vendor"].includes(
                     field.type || "",
                   ) ? (
-                  <select
-                    aria-label={field.label}
-                    name={field.key}
-                    defaultValue={value ?? (field.options?.[0] || "")}
-                    required={
-                      field.required ||
-                      ["category", "task"].includes(field.type || "")
-                    }
-                  >
-                    {field.choices ? <><option value="">Not selected</option>{field.choices.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</> : field.options ? (
-                      field.options.map((v) => (
-                        <option key={v} value={v}>
-                          {v || "Not set"}
-                        </option>
-                      ))
-                    ) : (
-                      <>
-                        <option value="">Not assigned</option>
-                        {(opts || []).map((r: any) => (
-                          <option value={r.id} key={r.id}>
-                            {r.name || r.title}
+                  <>
+                    <select
+                      aria-label={field.label}
+                      name={field.key}
+                      defaultValue={value ?? (field.options?.[0] || "")}
+                      disabled={!!optQuery?.isLoading}
+                      required={
+                        field.required ||
+                        ["category", "task"].includes(field.type || "")
+                      }
+                    >
+                      {field.choices ? (
+                        <>
+                          <option value="">Not selected</option>
+                          {field.choices.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </>
+                      ) : field.options ? (
+                        field.options.map((v) => (
+                          <option key={v} value={v}>
+                            {v || "Not set"}
                           </option>
-                        ))}
-                      </>
-                    )}
-                  </select>
+                        ))
+                      ) : optQuery?.isLoading ? (
+                        <option value="">Loading options…</option>
+                      ) : (
+                        <>
+                          <option value="">
+                            {field.required || field.type === "task"
+                              ? opts?.length
+                                ? "Select an option…"
+                                : "No eligible options available"
+                              : "Not assigned"}
+                          </option>
+                          {(opts || []).map((r: any) => (
+                            <option value={r.id} key={r.id}>
+                              {field.type === "task"
+                                ? `${r.title} (${r.phase} · ${r.status})`
+                                : r.name || r.title}
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                    {optQuery?.error && <ErrorBox error={optQuery.error} />}
+                  </>
                 ) : field.type === "checkbox" ? (
                   <input
                     type="checkbox"

@@ -719,6 +719,20 @@ export function scope(access: Access, module: string, action: string) {
     ) || false
   );
 }
+export const reportableModules = [
+  "settings",
+  "budget",
+  "expenses",
+  "sponsors",
+  "departments",
+  "volunteers",
+  "tasks",
+  "inventory",
+  "approvals",
+] as const;
+export function canViewReports(access: Access) {
+  return reportableModules.some((module) => !!scope(access, module, "export"));
+}
 export function parseRupees(value: string) {
   if (!/^\d+(\.\d{1,2})?$/.test(value))
     throw new Error(

@@ -8,6 +8,9 @@ import {
   summarizeFinancials,
   inventoryTotals,
   scope,
+  canViewReports,
+  reportableModules,
+  schemas,
   csv,
   date,
 } from "../packages/shared/domain";
@@ -385,5 +388,84 @@ describe("Financial & sponsorship analytics calculations", () => {
     expect(summary.receivedUniversityPaise).toBe(5000000);
     expect(summary.confirmedRegistrationPaise).toBe(2000000);
     expect(summary.receivedRegistrationPaise).toBe(2000000);
+  });
+});
+describe("Reports export RBAC & nullable dates", () => {
+  it("gates Reports visibility and export permissions across all 7 built-in roles", () => {
+    const matrix: Record<string, Record<string, string | false>> = {
+      "Super Admin": Object.fromEntries(reportableModules.map((m) => [m, "all"])),
+      Admin: Object.fromEntries(reportableModules.map((m) => [m, "all"])),
+      "Department Lead": {
+        settings: false,
+        budget: false,
+        expenses: false,
+        sponsors: false,
+        departments: "department",
+        volunteers: "department",
+        tasks: "department",
+        inventory: false,
+        approvals: false,
+      },
+      "Finance Manager": {
+        settings: false,
+        budget: "all",
+        expenses: "all",
+        sponsors: false,
+        departments: false,
+        volunteers: false,
+        tasks: false,
+        inventory: "all",
+        approvals: false,
+      },
+      "Sponsorship Manager": {
+        settings: false,
+        budget: false,
+        expenses: false,
+        sponsors: "all",
+        departments: false,
+        volunteers: false,
+        tasks: false,
+        inventory: false,
+        approvals: false,
+      },
+      Volunteer: Object.fromEntries(reportableModules.map((m) => [m, false])),
+      Viewer: Object.fromEntries(reportableModules.map((m) => [m, false])),
+    };
+    const expectedVisible: Record<string, boolean> = {
+      "Super Admin": true,
+      Admin: true,
+      "Department Lead": true,
+      "Finance Manager": true,
+      "Sponsorship Manager": true,
+      Volunteer: false,
+      Viewer: false,
+    };
+    for (const [role, expectedScopes] of Object.entries(matrix)) {
+      const access = { userId: "u1", roles: [role], departmentIds: ["d1"] };
+      expect(canViewReports(access)).toBe(expectedVisible[role]);
+      for (const mod of reportableModules) {
+        expect(scope(access, mod, "export")).toBe(expectedScopes[mod]);
+      }
+    }
+  });
+  it("allows clearing optional dates while keeping required dates validated", () => {
+    const parsedTask = schemas.tasks.parse({
+      title: "Date test",
+      phase: "Setup",
+      dateBasis: "Fixed",
+      fixedDate: null,
+      status: "Not started",
+    });
+    expect(parsedTask.fixedDate).toBeNull();
+    const parsedSponsor = schemas.sponsors.parse({
+      name: "Sponsor Co",
+      requestedPaise: 1000,
+      committedPaise: 0,
+      contributionType: "Cash",
+      stage: "Lead identified",
+      followUp: null,
+    });
+    expect(parsedSponsor.followUp).toBeNull();
+    expect(() => date.parse(null)).toThrow();
   });
 });

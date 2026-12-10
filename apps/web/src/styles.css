@@ -2545,3 +2545,19 @@ th {
   padding: 20px;
   margin-bottom: 0;
 }
+.error-boundary-card {
+  max-width: 520px;
+  width: calc(100% - 32px);
+  padding: 28px;
+}
+.audit-json {
+  background: #f5f3eb;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 240px;
+  margin: 0;
+}

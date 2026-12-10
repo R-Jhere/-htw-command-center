@@ -1,11 +1,12 @@
 import { api, qc } from "./lib/api";
-import { Badge, Empty, ErrorBox } from "./components/ui";
+import { Badge, Empty, ErrorBox, ErrorBoundary } from "./components/ui";
 import { Dashboard } from "./features/Dashboard";
 import { Records } from "./features/Records";
 import { EventSettings, Timeline } from "./features/Settings";
 import { Reports } from "./features/Reports";
 import { Profile, UserManagement } from "./features/Users";
 import { Imports } from "./features/Imports";
+import { ActivityLog } from "./features/ActivityLog";
 import { Login } from "./features/Login";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -49,11 +50,7 @@ import {
 } from "lucide-react";
 import {
   scope,
-  roles,
-  phases,
-  taskStatuses,
-  inventoryTotals,
-  progress,
+  canViewReports,
 } from "../../../packages/shared/domain";
 import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
@@ -133,6 +130,21 @@ function App() {
         <h2>Opening the command center…</h2>
       </div>
     );
+  if (me.error && (me.error as any).status !== 401)
+    return (
+      <main className="boot">
+        <div className="panel error-boundary-card" role="alert">
+          <div className="eyebrow">CONNECTION ISSUE</div>
+          <h1>Unable to reach the command center.</h1>
+          <ErrorBox error={me.error} />
+          <div className="detail-actions">
+            <button className="primary" onClick={() => void me.refetch()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      </main>
+    );
   if (!me.data)
     return (
       <Login onDone={() => client.invalidateQueries({ queryKey: ["me"] })} />
@@ -164,11 +176,9 @@ function App() {
   const eventId = membership.eventId;
   const allowed = (key: string) =>
     ["dashboard", "actions", "profile"].includes(key) ||
-    scope(
-      access,
-      key === "timeline" ? "tasks" : key === "reports" ? "settings" : key,
-      "view",
-    );
+    (key === "reports"
+      ? canViewReports(access)
+      : scope(access, key === "timeline" ? "tasks" : key, "view"));
   const notify = (text: string) => {
     setToast(text);
     void client.invalidateQueries({ queryKey: ["event"] });
@@ -324,6 +334,8 @@ function App() {
             <UserManagement eventId={eventId} notify={notify} />
           ) : page === "imports" ? (
             <Imports eventId={eventId} notify={notify} />
+          ) : page === "activity" ? (
+            <ActivityLog eventId={eventId} />
           ) : (
             <Records
               key={eventId+page}
@@ -371,8 +383,10 @@ const descriptions: Record<string, string> = {
 };
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <QueryClientProvider client={qc}>
-      <App />
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>
+    </ErrorBoundary>
   </React.StrictMode>,
 );

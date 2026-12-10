@@ -1,48 +1,11 @@
-import React, { useState, useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  LayoutDashboard,
-  Zap,
-  Settings2,
-  Users,
-  UserRound,
-  CheckSquare,
-  CalendarDays,
-  Handshake,
-  Wallet,
-  Package,
-  Trophy,
-  ShieldCheck,
-  FolderOpen,
-  BarChart3,
-  KeyRound,
-  History,
-  LogOut,
-  Plus,
-  Search,
-  X,
-  Menu,
-  ArrowUpRight,
-  ChevronRight,
-  CircleHelp,
-  Snowflake,
-  Check,
-  Download,
-  Bell,
-  Command,
-  AlertTriangle,
-} from "lucide-react";
-import {
-  scope,
-  roles,
-  phases,
-  taskStatuses,
-  inventoryTotals,
-  progress,
-} from "../../../../packages/shared/domain";
-import { api, qc, money, shortDate, today } from "../lib/api";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+import React, { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { BarChart3, Download, ShieldCheck } from "lucide-react";
+import { scope } from "../../../../packages/shared/domain";
+import { api } from "../lib/api";
+import { Empty, ErrorBox, Modal } from "../components/ui";
 import { display } from "./Records";
+
 export const reportTypes = [
   ["event-overview", "Event overview", "settings"],
   ["budget-summary", "Budget summary", "budget"],
@@ -56,8 +19,12 @@ export const reportTypes = [
   ["inventory-status", "Inventory status", "inventory"],
   ["approval-status", "Approval status", "approvals"],
 ];
+
 export function Reports({ eventId, access }: { eventId: string; access: any }) {
   const [selected, setSelected] = useState("");
+  const authorized = reportTypes.filter(
+    ([, , module]) => !!scope(access, module, "export"),
+  );
   return (
     <>
       <div className="notice">
@@ -65,10 +32,16 @@ export function Reports({ eventId, access }: { eventId: string; access: any }) {
         Reports include only records within your permission scope. Cancelled
         tasks are excluded from completion percentages.
       </div>
-      <div className="report-grid">
-        {reportTypes
-          .filter(([, , module]) => scope(access, module, "export"))
-          .map(([kind, title]) => (
+      {!authorized.length ? (
+        <section className="panel">
+          <Empty
+            title="No exportable reports"
+            detail="Your current role does not grant export permission for any report."
+          />
+        </section>
+      ) : (
+        <div className="report-grid">
+          {authorized.map(([kind, title]) => (
             <section className="panel report-card" key={kind}>
               <BarChart3 size={27} />
               <h2>{title}</h2>
@@ -85,7 +58,8 @@ export function Reports({ eventId, access }: { eventId: string; access: any }) {
               </div>
             </section>
           ))}
-      </div>
+        </div>
+      )}
       {selected && (
         <PrintReport
           module={selected}
@@ -96,6 +70,7 @@ export function Reports({ eventId, access }: { eventId: string; access: any }) {
     </>
   );
 }
+
 export function PrintReport({
   module,
   eventId,
@@ -119,7 +94,11 @@ export function PrintReport({
         Generated {new Date().toLocaleString("en-IN")}. {q.data?.total || 0}{" "}
         records.
       </p>
-      {q.data?.items.length === 0 ? (
+      {q.isLoading ? (
+        <div className="skeleton">Generating report preview…</div>
+      ) : q.error ? (
+        <ErrorBox error={q.error} />
+      ) : q.data?.items.length === 0 ? (
         <Empty title="No records for this report" />
       ) : (
         <div className="table-wrap">
@@ -145,7 +124,6 @@ export function PrintReport({
           </table>
         </div>
       )}
-      <ErrorBox error={q.error} />
       <button className="primary no-print" onClick={() => window.print()}>
         Print report
       </button>

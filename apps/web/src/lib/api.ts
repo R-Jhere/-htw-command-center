@@ -14,8 +14,20 @@ export async function api(url: string, method = "GET", data?: unknown) {
     },
     body: data ? (isFile ? data : JSON.stringify(data)) : undefined,
   });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || "Request failed");
+  const text = await response.text();
+  let body: any = {};
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = { error: response.statusText || "Unexpected server response" };
+    }
+  }
+  if (!response.ok) {
+    throw Object.assign(new Error(body.error || "Request failed"), {
+      status: response.status,
+    });
+  }
   if (body.csrfToken) csrf = body.csrfToken;
   return body;
 }
@@ -37,4 +49,20 @@ export const today = () =>
     new Date(),
   );
 
-export async function apiAll(url:string){let page=1;const items:any[]=[];for(;;){const response=await api(`${url}${url.includes('?')?'&':'?'}limit=100&page=${page}`);items.push(...response.items);if(response.total==null||items.length>=response.total||!response.items.length)return {...response,items,total:items.length};page++;}}
+export async function apiAll(url: string) {
+  let page = 1;
+  const items: any[] = [];
+  for (;;) {
+    const response = await api(
+      `${url}${url.includes("?") ? "&" : "?"}limit=100&page=${page}`,
+    );
+    items.push(...response.items);
+    if (
+      response.total == null ||
+      items.length >= response.total ||
+      !response.items.length
+    )
+      return { ...response, items, total: items.length };
+    page++;
+  }
+}

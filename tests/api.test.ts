@@ -974,6 +974,226 @@ describe.skipIf(!enabled)(
         variancePaise: -5500000,
       });
     });
+    it("supports optional date clearing, hydrated pickers, scoped audit logs, and role-based report exports", async () => {
+      const createdTask = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "Clearable task",
+          phase: "Setup",
+          departmentId,
+          dateBasis: "Fixed",
+          fixedDate: "2027-02-20",
+          status: "Not started",
+        });
+      expect(createdTask.status).toBe(201);
+      expect(createdTask.body.deadline).toBe("2027-02-20");
+
+      const clearedTask = await admin
+        .patch(base() + "/tasks/" + createdTask.body.id)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ version: createdTask.body.version, fixedDate: null });
+      expect(clearedTask.status).toBe(200);
+      expect(clearedTask.body.fixedDate).toBeNull();
+      expect(clearedTask.body.deadline).toBeNull();
+
+      const datedSponsor = await admin
+        .post(base() + "/sponsors")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          name: "Nullable Date Sponsor",
+          requestedPaise: 500000,
+          committedPaise: 0,
+          contributionType: "Cash",
+          stage: "Lead identified",
+          followUp: "2027-02-15",
+        });
+      expect(datedSponsor.status).toBe(201);
+      const clearedSponsor = await admin
+        .patch(base() + "/sponsors/" + datedSponsor.body.id)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ version: datedSponsor.body.version, followUp: null });
+      expect(clearedSponsor.status).toBe(200);
+      expect(clearedSponsor.body.followUp).toBeNull();
+
+      // Task dependencies include human-readable title and still reject self-reference.
+      const depAdd = await admin
+        .post(base() + "/tasks/" + createdTask.body.id + "/dependencies")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ dependsOnId: ownTaskId });
+      expect(depAdd.status).toBe(200);
+      expect(
+        (
+          await admin
+            .post(base() + "/tasks/" + createdTask.body.id + "/dependencies")
+            .set("Origin", origin)
+            .set("X-CSRF-Token", adminCsrf)
+            .send({ dependsOnId: createdTask.body.id })
+        ).status,
+      ).toBe(400);
+      const taskList = await admin.get(base() + "/tasks");
+      const hydratedTask = taskList.body.items.find(
+        (t: any) => t.id === createdTask.body.id,
+      );
+      expect(hydratedTask.dependencies[0].dependsOn).toMatchObject({
+        id: ownTaskId,
+        title: "Assigned task",
+      });
+
+      // Document links hydrate titles only for records the caller can view.
+      const docUpload = await admin
+        .post(base() + "/documents")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .field("category", "General")
+        .attach("file", Buffer.from("%PDF-1.4\n%%EOF"), {
+          filename: "rbac-links.pdf",
+          contentType: "application/pdf",
+        });
+      expect(docUpload.status).toBe(201);
+      await admin
+        .post(base() + "/documents/" + docUpload.body.id + "/links")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ module: "tasks", recordId: createdTask.body.id });
+      await admin
+        .post(base() + "/documents/" + docUpload.body.id + "/links")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ module: "sponsors", recordId: datedSponsor.body.id });
+
+      const adminDocs = await admin.get(base() + "/documents");
+      const adminDoc = adminDocs.body.items.find(
+        (d: any) => d.id === docUpload.body.id,
+      );
+      expect(adminDoc.links).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            module: "tasks",
+            recordId: createdTask.body.id,
+            recordTitle: "Clearable task",
+          }),
+          expect.objectContaining({
+            module: "sponsors",
+            recordId: datedSponsor.body.id,
+            recordTitle: "Nullable Date Sponsor",
+          }),
+        ]),
+      );
+
+      // Grant lead document view + override, verify sponsor link title stays hidden.
+      const hash = await bcrypt.hash(password, 4);
+      const docLeadUser = await db.user.create({
+        data: {
+          name: "Scoped Doc Lead",
+          email: randomUUID() + "@example.invalid",
+          passwordHash: hash,
+          memberships: {
+            create: {
+              eventId,
+              roles: ["Department Lead"],
+              departmentIds: [departmentId],
+              overrides: [{ module: "documents", action: "view", scope: "all", effect: "allow" }],
+            },
+          },
+        },
+      });
+      const docLead = request.agent(app);
+      await docLead
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: docLeadUser.email, password });
+      const leadDocs = await docLead.get(base() + "/documents");
+      const leadDoc = leadDocs.body.items.find(
+        (d: any) => d.id === docUpload.body.id,
+      );
+      expect(leadDoc.links).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            module: "tasks",
+            recordId: createdTask.body.id,
+            recordTitle: "Clearable task",
+          }),
+          expect.objectContaining({
+            module: "sponsors",
+            recordId: datedSponsor.body.id,
+            recordTitle: null,
+          }),
+        ]),
+      );
+
+      // Activity logs support module filter, recordId search, actor resolution, and secret redaction.
+      const secretAuditRecordId = randomUUID();
+      await db.auditLog.create({
+        data: {
+          eventId,
+          actorId: docLeadUser.id,
+          action: "token-check",
+          module: "users",
+          recordId: secretAuditRecordId,
+          before: { token: "raw-token-value", status: "Active" },
+          after: { passwordHash: "raw-hash-value", csrfSecret: "raw-csrf", status: "Suspended" },
+        },
+      });
+      const actRes = await admin.get(
+        base() + `/activity?module=users&q=${encodeURIComponent(secretAuditRecordId)}`,
+      );
+      expect(actRes.status).toBe(200);
+      expect(actRes.body.items).toHaveLength(1);
+      expect(actRes.body.items[0]).toMatchObject({
+        actorName: "Scoped Doc Lead",
+        module: "users",
+        recordId: secretAuditRecordId,
+        before: { token: "[REDACTED]", status: "Active" },
+        after: { passwordHash: "[REDACTED]", csrfSecret: "[REDACTED]", status: "Suspended" },
+      });
+
+      // Report exports across all 7 built-in roles.
+      const mkAgent = async (role: string) => {
+        const u = await db.user.create({
+          data: {
+            name: role + " User",
+            email: randomUUID() + "@example.invalid",
+            passwordHash: hash,
+            memberships: {
+              create: {
+                eventId,
+                roles: [role],
+                departmentIds: role === "Department Lead" ? [departmentId] : [],
+              },
+            },
+          },
+        });
+        const ag = request.agent(app);
+        const res = await ag
+          .post("/api/v1/auth/login")
+          .set("Origin", origin)
+          .send({ email: u.email, password });
+        expect(res.status).toBe(200);
+        return ag;
+      };
+      const [eventAdminAg, financeAg, sponsorAg, viewerAg] = await Promise.all([
+        mkAgent("Admin"),
+        mkAgent("Finance Manager"),
+        mkAgent("Sponsorship Manager"),
+        mkAgent("Viewer"),
+      ]);
+      expect((await admin.get(base() + "/reports/event-overview?format=json")).status).toBe(200);
+      expect((await eventAdminAg.get(base() + "/reports/budget-summary?format=json")).status).toBe(200);
+      expect((await lead.get(base() + "/reports/task-progress?format=json")).status).toBe(200);
+      expect((await lead.get(base() + "/reports/budget-summary?format=json")).status).toBe(403);
+      expect((await financeAg.get(base() + "/reports/expense-report?format=json")).status).toBe(200);
+      expect((await financeAg.get(base() + "/reports/sponsorship-pipeline?format=json")).status).toBe(403);
+      expect((await sponsorAg.get(base() + "/reports/sponsorship-pipeline?format=json")).status).toBe(200);
+      expect((await sponsorAg.get(base() + "/reports/expense-report?format=json")).status).toBe(403);
+      expect((await volunteer.get(base() + "/reports/task-progress?format=json")).status).toBe(403);
+      expect((await viewerAg.get(base() + "/reports/event-overview?format=json")).status).toBe(403);
+    });
     it("supports one-time invitations, account activation and session revocation", async () => {
       const invitation = await admin
         .post(base() + "/invitations")
