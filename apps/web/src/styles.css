@@ -156,6 +156,8 @@ small {
 .shell {
   display: flex;
   min-height: 100vh;
+  min-width: 0;
+  max-width: 100%;
 }
 .sidebar {
   width: 249px;
@@ -174,7 +176,7 @@ small {
   gap: 10px;
   color: var(--ink);
   text-decoration: none;
-  padding: 25px 20px 20px;
+  padding: 20px 20px 14px;
   font-family: "Space Grotesk", sans-serif;
   font-size: 26px;
   font-weight: 700;
@@ -214,7 +216,7 @@ small {
   border: 1px solid #d7d5cc;
   background: #f5f3eb;
   border-radius: 5px;
-  margin: 7px 16px 18px;
+  margin: 4px 16px 12px;
   padding: 12px 10px;
   font-weight: 650;
   font-size: 12px;
@@ -237,13 +239,16 @@ small {
   display: inline-block;
 }
 .sidebar nav {
-  overflow: auto;
-  padding: 0 13px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 13px 18px;
+  scroll-padding-bottom: 18px;
+  scrollbar-gutter: stable;
   flex: 1;
   scrollbar-width: thin;
 }
 .sidebar nav section {
-  margin-bottom: 20px;
+  margin-bottom: 15px;
 }
 .sidebar nav h2 {
   font-family: Inter, sans-serif;
@@ -258,7 +263,7 @@ small {
   background: none;
   width: 100%;
   justify-content: flex-start;
-  padding: 9px 11px;
+  padding: 8px 10px;
   gap: 11px;
   margin-bottom: 2px;
   border-radius: 4px;
@@ -285,8 +290,11 @@ small {
   margin-left: auto;
 }
 .sidebar-bottom {
-  border-top: 1px solid var(--line);
-  padding: 13px;
+  border-top: 1.5px solid var(--line);
+  background: #fffdf7;
+  box-shadow: 0 -8px 14px -10px rgba(23, 23, 23, 0.14);
+  flex-shrink: 0;
+  padding: 12px 13px;
 }
 .private-note {
   font-size: 10px;
@@ -330,6 +338,8 @@ small {
   margin-left: 249px;
   flex: 1;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
 }
 .topbar {
   height: 69px;
@@ -376,6 +386,7 @@ small {
   max-width: 1510px;
   margin: auto;
   padding: 30px 34px 0;
+  min-width: 0;
 }
 .page-heading {
   display: flex;
@@ -585,9 +596,10 @@ small {
 .stat-card > strong {
   display: block;
   font-family: "Space Grotesk", sans-serif;
-  font-size: 29px;
+  font-size: clamp(21px, 2.2vw, 29px);
   letter-spacing: -1px;
-  white-space: nowrap;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
 }
 .stat-card p {
   font-size: 9px;
@@ -606,10 +618,13 @@ small {
   gap: 22px;
 }
 .panel {
+  position: relative;
   background: #fffefa;
   border: 1.5px solid var(--ink);
   border-radius: 5px;
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
   margin-bottom: 22px;
 }
 .panel-title {
@@ -1220,6 +1235,7 @@ input::placeholder {
 .toolbar-buttons {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 .toolbar-buttons select {
@@ -1236,8 +1252,12 @@ input::placeholder {
   white-space: nowrap;
 }
 .table-wrap {
+  position: relative;
   width: 100%;
-  overflow: auto;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 table {
   border-collapse: collapse;
@@ -1246,6 +1266,7 @@ table {
   font-size: 12px;
 }
 th {
+  position: relative;
   font-size: 10px;
   letter-spacing: 0.3px;
   font-weight: 650;
@@ -1293,6 +1314,7 @@ td {
 }
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 5px;
   border-bottom: 1px solid #bbbfae;
   margin-bottom: 20px;
@@ -1940,7 +1962,8 @@ legend {
     padding: 15px;
   }
   .stat-card > strong {
-    font-size: 27px;
+    font-size: clamp(19px, 4.5vw, 24px);
+    white-space: normal;
   }
   .stat-card > div {
     font-size: 10px;
@@ -1990,7 +2013,7 @@ legend {
     font-size: 12px;
   }
   .funding-total strong {
-    font-size: 36px;
+    font-size: clamp(24px, 7.5vw, 34px);
   }
   .funding-foot,
   .cash-foot {
@@ -2072,7 +2095,16 @@ legend {
   }
   .settings-grid {
     padding: 20px;
-    gap: 24px;
+    gap: 20px;
+    grid-template-columns: 1fr;
+  }
+  .tabs button {
+    padding: 9px 12px;
+    font-size: 11px;
+  }
+  .modal {
+    width: calc(100% - 20px);
+    max-width: 100%;
   }
   .settings-grid dd {
     font-size: 12px;
@@ -2294,7 +2326,7 @@ th {
   font-size: 12px;
 }
 .stat-card > strong {
-  font-size: 28px;
+  font-size: clamp(21px, 2.2vw, 28px);
 }
 @media (max-width: 1200px) {
   .agenda-date {
@@ -2307,7 +2339,7 @@ th {
     font-size: 12px;
   }
   .stat-card > strong {
-    font-size: 25px;
+    font-size: clamp(19px, 2.2vw, 25px);
   }
   .stat-card > div {
     font-size: 11px;
@@ -2333,7 +2365,7 @@ th {
     font-size: 9px;
   }
   .stat-card > strong {
-    font-size: 27px;
+    font-size: clamp(19px, 5vw, 25px);
   }
   .page-heading p {
     font-size: 13px;
@@ -2491,6 +2523,14 @@ th {
   }
   .rule-builder button {
     grid-column: span 2;
+  }
+}
+@media (max-width: 520px) {
+  .stats-grid {
+    grid-template-columns: 1fr;
+  }
+  .dashboard-grid > div:nth-child(2) {
+    display: block;
   }
 }
 .import-form {

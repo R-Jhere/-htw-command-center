@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   CheckSquare,
@@ -38,6 +38,7 @@ export function Imports({
 
   const [rawJson, setRawJson] = useState("");
   const [fileName, setFileName] = useState("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [showPaste, setShowPaste] = useState(false);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState("");
@@ -118,6 +119,7 @@ export function Imports({
       setPreviewData(null);
       setRawJson("");
       setFileName("");
+      if (fileInputRef.current) fileInputRef.current.value = "";
       setConfirmChecked(false);
       notify("Workbook snapshot imported");
     } catch (err) {
@@ -210,6 +212,7 @@ export function Imports({
           <label>
             JSON workbook snapshot file (.json)
             <input
+              ref={fileInputRef}
               aria-label="Workbook snapshot file"
               type="file"
               accept=".json,application/json"
@@ -255,6 +258,7 @@ export function Imports({
                 onClick={() => {
                   setRawJson("");
                   setFileName("");
+                  if (fileInputRef.current) fileInputRef.current.value = "";
                   setPreviewError("");
                 }}
               >

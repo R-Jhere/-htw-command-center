@@ -114,6 +114,14 @@ function App() {
     return () => window.removeEventListener("hashchange", listener);
   }, []);
   useEffect(() => {
+    if (!mobile) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobile(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobile]);
+  useEffect(() => {
     if (toast) {
       const timer = setTimeout(() => setToast(""), 4500);
       return () => clearTimeout(timer);
@@ -205,7 +213,7 @@ function App() {
           </div>
           <ChevronRight size={15} />
         </div>}
-        <nav>
+        <nav aria-label="Primary navigation">
           {navigation.map((group) => (
             <section key={group.label}>
               <h2>{group.label}</h2>
@@ -253,6 +261,7 @@ function App() {
           <button
             className="icon-button mobile-menu"
             aria-label="Open navigation"
+            aria-expanded={mobile}
             onClick={() => setMobile(true)}
           >
             <Menu />

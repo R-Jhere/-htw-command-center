@@ -452,3 +452,80 @@ test("clears optional dates, picks task dependencies and document links by name,
   ).toHaveCount(0);
   await ctx.close();
 });
+test("prevents horizontal overflow across all viewports, keeps KPI cards and sidebar accessible, and fixes import/select UX", async ({
+  page,
+}) => {
+  test.setTimeout(60000);
+  // 1. Client-side required relationship select validation (Budget category on Add expense)
+  await page.getByRole("button", { name: "Budget & Expenses", exact: true }).click();
+  await page.getByRole("button", { name: "Actual expenses", exact: true }).click();
+  await page.getByRole("button", { name: "Add expense", exact: true }).click();
+  const expDialog = page.getByRole("dialog");
+  await expect(expDialog.getByLabel("Budget category")).toHaveAttribute("required", "");
+  const isInvalidBeforeSelect = await expDialog
+    .getByLabel("Budget category")
+    .evaluate((el: HTMLSelectElement) => !el.checkValidity());
+  expect(isInvalidBeforeSelect).toBe(true);
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  // 2. Native file input resets after Clear so selecting the same snapshot file works immediately
+  await page.getByLabel("Active event").selectOption(credentials().sandboxEventId);
+  await page.getByRole("button", { name: "Spreadsheet Imports", exact: true }).click();
+  await page.getByLabel("Workbook snapshot file").setInputFiles("docs/source-workbook.json");
+  await expect(page.getByText("Selected file:")).toBeVisible();
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(page.getByText("Selected file:")).toHaveCount(0);
+  await page.getByLabel("Workbook snapshot file").setInputFiles("docs/source-workbook.json");
+  await page.getByRole("button", { name: "Preview import" }).click();
+  await expect(page.getByRole("dialog").getByText("Additions: 66")).toBeVisible();
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await page.getByLabel("Active event").selectOption(credentials().eventId);
+
+  // 3. Responsive checks across all 5 audit viewports: zero horizontal overflow & KPI card containment
+  const viewports = [
+    { width: 1440, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 768, height: 1024 },
+    { width: 390, height: 844 },
+    { width: 360, height: 800 },
+  ];
+  const pagesToCheck = [
+    "Overview",
+    "Event Settings",
+    "Departments",
+    "Task Tracker",
+    "Sponsorship CRM",
+    "Budget & Expenses",
+    "Activity Log",
+  ];
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    for (const label of pagesToCheck) {
+      if (vp.width <= 720) {
+        const navBtn = page.getByRole("button", { name: "Open navigation" });
+        if (await navBtn.isVisible()) await navBtn.click();
+      }
+      await page.getByRole("button", { name: label, exact: true }).click();
+      await expect(
+        page.getByRole("heading", {
+          name: label === "Overview" ? "Mission control." : label,
+          exact: true,
+        }),
+      ).toBeVisible();
+      const metrics = await page.evaluate(() => {
+        const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+        const statOverflows = [...document.querySelectorAll(".stat-card")].filter((card) => {
+          const val = card.querySelector("strong");
+          if (!val) return false;
+          const cr = card.getBoundingClientRect();
+          const vr = val.getBoundingClientRect();
+          return vr.right > cr.right + 1 || vr.left < cr.left - 1;
+        }).length;
+        return { docOverflow, statOverflows };
+      });
+      expect(metrics.docOverflow).toBeLessThanOrEqual(1);
+      expect(metrics.statOverflows).toBe(0);
+    }
+  }
+});

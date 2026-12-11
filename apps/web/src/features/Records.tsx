@@ -184,7 +184,7 @@ export const fieldSets: Record<string, Field[]> = {
   ],
   expenses: [
     f("description", "Description", "text", undefined, true),
-    f("categoryId", "Budget category", "category"),
+    f("categoryId", "Budget category", "category", undefined, true),
     f("amountPaise", "Amount (₹)", "money"),
     f("vendor", "Vendor / payee"),
     f("vendorId","Vendor record","vendor"),
@@ -994,7 +994,7 @@ export function Records({
                     "Department assignment",
                     "assignments",
                     [
-                      f("departmentId", "Department", "department"),
+                      f("departmentId", "Department", "department", undefined, true),
                       f("role", "Role", "text", undefined, true),
                       f("reportingLead", "Reporting lead"),
                       f("shift", "Shift"),
@@ -1334,6 +1334,7 @@ export function FormModal({
                   ) ? (
                   <>
                     <select
+                      key={optQuery ? `${field.key}-${rawOpts ? "ready" : "loading"}` : field.key}
                       aria-label={field.label}
                       name={field.key}
                       defaultValue={value ?? (field.options?.[0] || "")}

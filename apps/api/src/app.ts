@@ -127,11 +127,76 @@ const redactAuditSecrets = (value: unknown): unknown => {
   }
   return value;
 };
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 20,
+const rateLimitMessage = {
+  error: "Too many authentication attempts. Please wait a few minutes and try again.",
+};
+const authWindowMs = 15 * 60 * 1000;
+const normalizedLoginEmail = (req: AuthRequest) => {
+  const raw = req.body?.email;
+  return typeof raw === "string" ? raw.trim().toLowerCase().slice(0, 254) : "";
+};
+// Layered campus-NAT auth rate limiting:
+// 1. Per (IP + email) failed attempts prevent targeted password brute force without locking out teammates.
+const loginAccountLimiter = rateLimit({
+  windowMs: authWindowMs,
+  limit: 8,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `${req.ip || "unknown"}:${normalizedLoginEmail(req as AuthRequest)}`,
+  validate: false,
   standardHeaders: "draft-7",
   legacyHeaders: false,
+  message: rateLimitMessage,
+});
+// 2. Per-IP failed attempts block distributed password spraying across many accounts from one IP
+// without blocking concurrent legitimate campus-NAT logins or counting 429 responses.
+const createFailureRateLimiter = (limit: number, windowMs: number): RequestHandler => {
+  const store = new Map<string, { count: number; resetAt: number }>();
+  return (req, res, next) => {
+    const key = req.ip || "unknown";
+    const now = Date.now();
+    const existing = store.get(key);
+    if (existing && existing.resetAt <= now) store.delete(key);
+    const active = store.get(key);
+    if (active && active.count >= limit) {
+      res.set("Retry-After", String(Math.max(1, Math.ceil((active.resetAt - now) / 1000))));
+      return res.status(429).json(rateLimitMessage);
+    }
+    res.on("finish", () => {
+      if (res.statusCode >= 400 && res.statusCode !== 429) {
+        const ts = Date.now();
+        const cur = store.get(key);
+        if (!cur || cur.resetAt <= ts) {
+          if (store.size > 5000) {
+            for (const [k, v] of store.entries()) {
+              if (v.resetAt <= ts) store.delete(k);
+            }
+          }
+          store.set(key, { count: 1, resetAt: ts + windowMs });
+        } else {
+          cur.count += 1;
+        }
+      }
+    });
+    next();
+  };
+};
+const loginIpFailLimiter = createFailureRateLimiter(30, authWindowMs);
+// 3. Broad per-IP login ceiling caps bcrypt CPU load while allowing ~40+ shared-NAT logins.
+const loginIpTotalLimiter = rateLimit({
+  windowMs: authWindowMs,
+  limit: 120,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: rateLimitMessage,
+});
+// 4. Separate invitation activation limiters block token brute-force while allowing campus onboarding.
+const inviteFailLimiter = createFailureRateLimiter(20, authWindowMs);
+const inviteTotalLimiter = rateLimit({
+  windowMs: authWindowMs,
+  limit: 80,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: rateLimitMessage,
 });
 app.get(
   "/api/v1/health",
@@ -142,7 +207,9 @@ app.get(
 );
 app.post(
   "/api/v1/auth/login",
-  authLimiter,
+  loginIpTotalLimiter,
+  loginIpFailLimiter,
+  loginAccountLimiter,
   wrap(async (req, res) => {
     const input = z
       .object({
@@ -172,7 +239,8 @@ app.post(
 );
 app.post(
   "/api/v1/invitations/accept",
-  authLimiter,
+  inviteTotalLimiter,
+  inviteFailLimiter,
   wrap(async (req, res) => {
     const input = z
       .object({

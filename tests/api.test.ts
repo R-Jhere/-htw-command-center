@@ -1232,5 +1232,131 @@ describe.skipIf(!enabled)(
         process.env.APP_ORIGIN = savedOrigin;
       }
     });
+    it("supports shared campus-NAT logins while rate-limiting single-account brute force, distributed spraying, and invalid invitations", async () => {
+      const hash = await bcrypt.hash(password, 4);
+      const targetEmail = `target-${randomUUID()}@example.invalid`;
+      const teammateEmail = `teammate-${randomUUID()}@example.invalid`;
+      for (const [name, email] of [
+        ["Campus Target", targetEmail],
+        ["Campus Teammate", teammateEmail],
+      ]) {
+        await db.user.create({
+          data: {
+            name,
+            email,
+            passwordHash: hash,
+            memberships: {
+              create: { eventId, roles: ["Viewer"], departmentIds: [] },
+            },
+          },
+        });
+      }
+
+      // 1. Multiple successful logins (>20) from a shared IP succeed without throttling.
+      for (let i = 0; i < 25; i++) {
+        const res = await request(app)
+          .post("/api/v1/auth/login")
+          .set("Origin", origin)
+          .send({
+            email: i % 2 === 0 ? targetEmail : teammateEmail,
+            password,
+          });
+        expect(res.status).toBe(200);
+      }
+
+      // 2. Repeated failed attempts against one account throttle on the 9th failure,
+      // and spoofed X-Forwarded-For headers do not bypass rate limiting when trust proxy is off.
+      for (let i = 0; i < 8; i++) {
+        const failRes = await request(app)
+          .post("/api/v1/auth/login")
+          .set("Origin", origin)
+          .set("X-Forwarded-For", `203.0.113.${i + 10}`)
+          .send({ email: targetEmail, password: "WrongPassword1!" });
+        expect(failRes.status).toBe(401);
+      }
+      const blockedTarget = await request(app)
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .set("X-Forwarded-For", "203.0.113.99")
+        .send({ email: targetEmail, password: "WrongPassword1!" });
+      expect(blockedTarget.status).toBe(429);
+
+      // 3. Another teammate on the same shared IP can still sign in legitimately.
+      const teammateOk = await request(app)
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: teammateEmail, password });
+      expect(teammateOk.status).toBe(200);
+
+      // 4. Non-existent email exhibits identical 401 -> 429 behavior without leaking existence.
+      const ghostEmail = `ghost-${randomUUID()}@example.invalid`;
+      for (let i = 0; i < 8; i++) {
+        const r = await request(app)
+          .post("/api/v1/auth/login")
+          .set("Origin", origin)
+          .send({ email: ghostEmail, password: "WrongPassword1!" });
+        expect(r.status).toBe(401);
+      }
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/auth/login")
+            .set("Origin", origin)
+            .send({ email: ghostEmail, password: "WrongPassword1!" })
+        ).status,
+      ).toBe(429);
+
+      // 5. Invitation acceptance remains available on the shared IP, then throttles invalid token floods.
+      const inv = await admin
+        .post(base() + "/invitations")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          email: `inv-${randomUUID()}@example.invalid`,
+          name: "Campus Invitee",
+          roles: ["Viewer"],
+          departmentIds: [],
+        });
+      expect(inv.status).toBe(201);
+      const invToken = new URL(inv.body.url).searchParams.get("invite");
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/invitations/accept")
+            .set("Origin", origin)
+            .send({ token: invToken, password })
+        ).status,
+      ).toBe(200);
+
+      let hitInvite429 = false;
+      for (let i = 0; i < 25; i++) {
+        const r = await request(app)
+          .post("/api/v1/invitations/accept")
+          .set("Origin", origin)
+          .send({ token: "a".repeat(64), password });
+        if (r.status === 429) {
+          hitInvite429 = true;
+          break;
+        }
+      }
+      expect(hitInvite429).toBe(true);
+
+      // 6. Distributed password spraying across distinct accounts triggers IP-level 429.
+      let hitSpray429 = false;
+      for (let i = 0; i < 35; i++) {
+        const r = await request(app)
+          .post("/api/v1/auth/login")
+          .set("Origin", origin)
+          .send({
+            email: `spray-${i}-${randomUUID()}@example.invalid`,
+            password: "WrongPassword1!",
+          });
+        if (r.status === 429) {
+          hitSpray429 = true;
+          break;
+        }
+      }
+      expect(hitSpray429).toBe(true);
+    });
   },
 );
