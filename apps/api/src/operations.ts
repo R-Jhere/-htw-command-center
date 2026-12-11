@@ -20,6 +20,7 @@ import {
   rollbackPreview,
   rollbackImport,
 } from "./imports";
+import { enqueueOutboxEvent, scheduleOutboxKick } from "./notifications";
 export function registerOperations(router: Router, c: any) {
   const {
     db,
@@ -267,8 +268,10 @@ export function registerOperations(router: Router, c: any) {
     wrap(async (req: any, res: any) => {
       if (["assigned", "own"].includes(String(scope(req.access, "tasks", "edit"))))
         fail("You may only update task progress", 403);
+      let kickOutbox = false;
       await serial(async (tx: any) => {
         const task = await record(req, "tasks", req.params.id, "edit", tx);
+        const wasDepBlocked = computeTaskBlocking(task).isDependencyBlocked;
         await tx.taskDependency.delete({
           where: {
             taskId_dependsOnId: {
@@ -285,7 +288,9 @@ export function registerOperations(router: Router, c: any) {
           status: task.status,
           dependencies: remaining,
         }).isDependencyBlocked;
-        await audit(
+        const domainEvents =
+          wasDepBlocked && !stillDepBlocked ? ["task_unblocked"] : [];
+        const auditRow = await audit(
           tx,
           req,
           "dependency removed",
@@ -294,10 +299,30 @@ export function registerOperations(router: Router, c: any) {
           undefined,
           {
             dependsOnId: req.params.dependsOnId,
-            ...( !stillDepBlocked ? { domainEvents: ["task_unblocked"] } : {}),
+            ...(domainEvents.length ? { domainEvents } : {}),
           },
         );
+        if (domainEvents.length) {
+          kickOutbox = true;
+          await enqueueOutboxEvent(tx, {
+            eventId: req.eventId!,
+            eventType: "task_domain_event",
+            sourceAuditLogId: auditRow.id,
+            payload: {
+              taskId: task.id,
+              actorUserId: req.user!.id,
+              domainEvents,
+              before: {
+                assignedUserId: task.assignedUserId,
+                priority: task.priority,
+                deadline: task.deadline,
+                status: task.status,
+              },
+            },
+          });
+        }
       });
+      if (kickOutbox) scheduleOutboxKick(req.eventId!);
       res.json({ ok: true });
     }),
   );

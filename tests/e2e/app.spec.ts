@@ -826,3 +826,214 @@ test("supports task priorities, My Tasks views, deadline/blocked warnings, combi
     expect(taskOverflow).toBeLessThanOrEqual(1);
   }
 });
+
+test("supports U3 notification bell, inbox, mark-read, preferences, announcements publishing, department targeting, and mobile layout", async ({
+  page,
+  browser,
+}) => {
+  const pw = credentials().password;
+  const inviteAndLogin = async (
+    name: string,
+    email: string,
+    deptLabel: string,
+  ) => {
+    await page
+      .getByRole("button", { name: "Users & Permissions", exact: true })
+      .click();
+    await page.getByRole("button", { name: "Invite user" }).click();
+    const dlg = page.getByRole("dialog");
+    await dlg.getByLabel("Name", { exact: true }).fill(name);
+    await dlg.getByLabel("Email", { exact: true }).fill(email);
+    await dlg.getByLabel("Volunteer", { exact: true }).check();
+    await dlg.getByLabel(deptLabel, { exact: true }).check();
+    await dlg.getByRole("button", { name: "Create invitation" }).click();
+    const link = await page.getByLabel("Activation link").inputValue();
+    await page.getByRole("button", { name: "Close dialog" }).click();
+
+    const ctx = await browser.newContext();
+    const p = await ctx.newPage();
+    await p.goto(link);
+    await p.getByLabel("Password", { exact: true }).fill(pw);
+    await p.getByRole("button", { name: "Activate account" }).click();
+    await expect(p.getByText("Your password is set.")).toBeVisible();
+    await p.getByRole("link", { name: "Continue to sign in" }).click();
+    await p.getByLabel("Email address").fill(email);
+    await p.getByLabel("Password", { exact: true }).fill(pw);
+    await p.getByRole("button", { name: "Enter command center" }).click();
+    await expect(
+      p.getByRole("heading", { name: "Mission control." }),
+    ).toBeVisible();
+    return { ctx, page: p };
+  };
+
+  const ts = Date.now();
+  const techEmail = `u3.tech.${ts}@example.invalid`;
+  const finEmail = `u3.fin.${ts}@example.invalid`;
+  const tech = await inviteAndLogin("U3 Tech Volunteer", techEmail, "Technical");
+  const fin = await inviteAndLogin("U3 Finance Volunteer", finEmail, "Finance");
+
+  try {
+    // 1. Admin creates and publishes a Technical-targeted announcement & an Urgent event-wide announcement.
+    await page.getByRole("button", { name: "Announcements", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Announcements", exact: true }),
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "New announcement" }).click();
+    let dlg = page.getByRole("dialog");
+    await dlg.getByLabel("Announcement title").fill("Tech Lab Check-In");
+    await dlg.getByLabel("Importance").selectOption("Important");
+    await dlg.getByLabel("Audience scope").selectOption("departments");
+    await dlg.getByLabel("Technical", { exact: true }).check();
+    await dlg.getByLabel("Message").fill("Calibration starts at 16:00.");
+    await dlg.getByRole("button", { name: "Save draft" }).click();
+    await expect(dlg).not.toBeVisible();
+
+    const techCard = page.locator(".announcement-card", {
+      hasText: "Tech Lab Check-In",
+    });
+    await expect(techCard).toBeVisible();
+    await techCard.getByRole("button", { name: "Publish" }).click();
+    dlg = page.getByRole("dialog");
+    await dlg.getByRole("button", { name: "Confirm publish" }).click();
+    await expect(dlg).not.toBeVisible();
+    await expect(techCard.getByText("Published", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "New announcement" }).click();
+    dlg = page.getByRole("dialog");
+    await dlg.getByLabel("Announcement title").fill("All Hands Gate Briefing");
+    await dlg.getByLabel("Importance").selectOption("Urgent");
+    await dlg.getByLabel("Audience scope").selectOption("event");
+    await dlg.getByLabel("Message").fill("Report to main auditorium immediately.");
+    await dlg.getByRole("button", { name: "Save draft" }).click();
+    await expect(dlg).not.toBeVisible();
+
+    const urgentCard = page.locator(".announcement-card", {
+      hasText: "All Hands Gate Briefing",
+    });
+    await urgentCard.getByRole("button", { name: "Publish" }).click();
+    dlg = page.getByRole("dialog");
+    await dlg.getByRole("button", { name: "Confirm publish" }).click();
+    await expect(dlg).not.toBeVisible();
+
+    // 2. Admin assigns a Critical task to the Technical volunteer.
+    await page.getByRole("button", { name: "Task Tracker", exact: true }).click();
+    await page.getByRole("button", { name: "Add task", exact: true }).click();
+    dlg = page.getByRole("dialog");
+    await dlg.getByLabel("Task title").fill("U3 Soundcheck Rig");
+    await dlg.getByLabel("Priority", { exact: true }).selectOption("Critical");
+    const techOpt = await dlg
+      .getByLabel("Assigned account")
+      .locator("option", { hasText: "U3 Tech Volunteer" })
+      .first()
+      .getAttribute("value");
+    await dlg.getByLabel("Assigned account").selectOption(techOpt!);
+    await dlg.getByLabel("Fixed deadline").fill("2027-02-25");
+    await dlg.getByRole("button", { name: "Save changes" }).click();
+    await expect(dlg).not.toBeVisible();
+
+    // 3. Technical volunteer checks Bell unread badge, dropdown, Notification Center, Mark all read, and Preferences.
+    await tech.page.reload();
+    const techBell = tech.page.getByRole("button", {
+      name: /Notifications \(\d+ unread\)/,
+    });
+    await expect(techBell).toBeVisible();
+    await techBell.click();
+    const dropdown = tech.page.getByRole("dialog", {
+      name: "Recent notifications",
+    });
+    await expect(dropdown).toBeVisible();
+    await expect(dropdown.getByText("U3 Soundcheck Rig").first()).toBeVisible();
+    await expect(
+      dropdown.getByText("Urgent: All Hands Gate Briefing"),
+    ).toBeVisible();
+    await dropdown
+      .getByRole("button", { name: /^Mark ".*" as read$/ })
+      .first()
+      .click();
+
+    await dropdown
+      .getByRole("button", { name: "View all notifications" })
+      .click();
+    await expect(
+      tech.page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+
+    await tech.page.getByRole("tab", { name: "Task updates" }).click();
+    await expect(tech.page.getByText("U3 Soundcheck Rig").first()).toBeVisible();
+    await tech.page.getByRole("tab", { name: "All" }).click();
+    await tech.page.getByRole("button", { name: /Mark all read/ }).click();
+    await expect(
+      tech.page.locator(".notification-bell-btn"),
+    ).toHaveAttribute("aria-label", "Notifications");
+
+    await tech.page.getByRole("button", { name: "Preferences" }).click();
+    const announcementsCheckbox = tech.page
+      .locator("label.pref-row", { hasText: "General announcements" })
+      .locator('input[type="checkbox"]');
+    await announcementsCheckbox.uncheck();
+    await expect(
+      tech.page.getByText("Notification preferences saved"),
+    ).toBeVisible();
+
+    // 4. Verify department-targeted vs event-wide announcement visibility across both volunteers.
+    await tech.page
+      .getByRole("button", { name: "Announcements", exact: true })
+      .click();
+    await expect(tech.page.getByText("Tech Lab Check-In")).toBeVisible();
+    await expect(tech.page.getByText("All Hands Gate Briefing")).toBeVisible();
+    await expect(
+      tech.page.getByRole("button", { name: "New announcement" }),
+    ).toHaveCount(0);
+
+    await fin.page
+      .getByRole("button", { name: "Announcements", exact: true })
+      .click();
+    await expect(fin.page.getByText("All Hands Gate Briefing")).toBeVisible();
+    await expect(fin.page.getByText("Tech Lab Check-In")).toHaveCount(0);
+
+    // 5. Responsive layout checks on Notifications, Announcements, and open Bell dropdown across all 5 viewports.
+    const adminMenuBtn = page.getByRole("button", { name: "Open navigation" });
+    const goAdmin = async (label: string) => {
+      if (await adminMenuBtn.isVisible()) await adminMenuBtn.click();
+      await page
+        .getByRole("navigation", { name: "Primary navigation" })
+        .getByRole("button", { name: label, exact: true })
+        .click();
+    };
+    for (const vp of [
+      { width: 1440, height: 900 },
+      { width: 1366, height: 768 },
+      { width: 768, height: 1024 },
+      { width: 390, height: 844 },
+      { width: 360, height: 800 },
+    ]) {
+      await page.setViewportSize(vp);
+      await goAdmin("Notifications");
+      const notifOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(notifOverflow).toBeLessThanOrEqual(1);
+
+      await goAdmin("Announcements");
+      const annOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(annOverflow).toBeLessThanOrEqual(1);
+
+      const bell = page.locator(".notification-bell-btn");
+      await bell.click();
+      const dd = page.getByRole("dialog", { name: "Recent notifications" });
+      await expect(dd).toBeVisible();
+      const ddBox = await dd.boundingBox();
+      expect(ddBox).toBeTruthy();
+      expect(ddBox!.x).toBeGreaterThanOrEqual(0);
+      expect(ddBox!.x + ddBox!.width).toBeLessThanOrEqual(vp.width + 1);
+      await page.keyboard.press("Escape");
+      await expect(dd).not.toBeVisible();
+    }
+  } finally {
+    await tech.ctx.close();
+    await fin.ctx.close();
+  }
+});

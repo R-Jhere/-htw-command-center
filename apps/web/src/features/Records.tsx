@@ -321,11 +321,15 @@ export function Records({
   eventId,
   access,
   notify,
+  focusedRecordId,
+  onClearFocus,
 }: {
   module: string;
   eventId: string;
   access: any;
   notify: (s: string) => void;
+  focusedRecordId?: string | null;
+  onClearFocus?: () => void;
 }) {
   const group = baseModule === "budget" ? ["budget","expenses","funding","vendors"] : baseModule === "sponsors" ? ["sponsors","packages"] : [baseModule];
   const [sub,setSub]=useState(group.find(m=>scope(access,m,"view"))||group[0]);
@@ -364,6 +368,26 @@ export function Records({
     [action, setAction] = useState<any>(null),
     [error, setError] = useState("");
   const base = `/events/${eventId}`;
+  useEffect(() => {
+    if (module !== "tasks" || !focusedRecordId) return;
+    let cancelled = false;
+    void api(`${base}/tasks/${focusedRecordId}`)
+      .then((item) => {
+        if (!cancelled) {
+          setDetail(item);
+          onClearFocus?.();
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          notify(err?.message || "This task is no longer accessible.");
+          onClearFocus?.();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [base, focusedRecordId, module]);
   const expensesForBudgetQuery = useQuery({
     queryKey: ["event", eventId, "budgetExpenses"],
     queryFn: () => apiAll(`${base}/expenses`),

@@ -160,3 +160,23 @@ Set `MAIL_PROVIDER` in production to a live delivery transport (`smtp` or `resen
    - Once production SMTP/Resend delivery is confirmed healthy, set `REQUIRE_INSTITUTIONAL_INVITES=true` so newly created `invite` links require an address matching `INSTITUTIONAL_EMAIL_DOMAINS`. Existing users and `recovery` links remain unaffected.
 3. **Stage 3 (Global Enforcement — Explicit Approval Required)**:
    - Only enable mandatory verified institutional identity across existing accounts after all active organizers show `Verified` institutional emails in `Users & Permissions` and leadership explicitly approves the cutover.
+
+---
+
+## 9. Notification Outbox & Deadline Reminder Worker Scheduling
+
+Task and announcement notifications are persisted transactionally in `NotificationOutbox` before best-effort in-process delivery, and server startup drains pending outbox items automatically after restarts. Deadline reminders (`task_reminder_24h`, `task_reminder_due_today`, `task_reminder_overdue`, `task_reminder_critical_overdue`) are evaluated explicitly via a repeatable, idempotent worker rather than relying on fragile long-lived timers:
+
+```bash
+npm run notifications:run
+```
+
+### Recommended Staging / Production Schedule
+
+Run `npm run notifications:run` every **15 minutes** using an OS scheduler (`systemd` timer or `cron`) or platform scheduled job (`CronJob` / managed worker) with `DATABASE_URL` and `.env` loaded:
+
+- **Cron example (every 15 minutes)**:
+  ```cron
+  */15 * * * * cd /opt/htw-command-center && /usr/bin/env bash -lc 'set -a && source .env && set +a && npm run notifications:run >> /var/log/htw-notifications.log 2>&1'
+  ```
+- **Systemd timer / Kubernetes CronJob**: invoke the same `npx tsx scripts/notifications/worker.ts` entrypoint with `concurrencyPolicy: Forbid`. Because outbox claiming uses PostgreSQL `FOR UPDATE SKIP LOCKED` and reminders enforce `Notification.deduplicationKey` uniqueness, overlapping runs will not create duplicate notifications.

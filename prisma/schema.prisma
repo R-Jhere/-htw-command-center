@@ -22,6 +22,9 @@ model User {
   sessions                     Session[]
   memberships                  Membership[]
   verificationTokens           EmailVerificationToken[]
+  notifications                Notification[]           @relation("notificationRecipient")
+  notificationPreferences      NotificationPreference[]
+  announcements                Announcement[]           @relation("announcementAuthor")
 }
 
 model EmailVerificationToken {
@@ -123,8 +126,12 @@ model Event {
   documents              Document[]
   packages               SponsorPackage[]
   funding                Funding[]
-  vendors                Vendor[]
-  accessRoles            AccessRole[]
+  vendors                 Vendor[]
+  accessRoles             AccessRole[]
+  notifications           Notification[]
+  notificationPreferences NotificationPreference[]
+  notificationOutbox      NotificationOutbox[]
+  announcements           Announcement[]
 }
 
 model Department {
@@ -640,4 +647,82 @@ model DocumentLink {
 
   @@unique([documentId, module, recordId])
   @@index([module, recordId])
+}
+
+model Notification {
+  id               String    @id @default(cuid())
+  eventId          String
+  event            Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  recipientUserId  String
+  recipient        User      @relation("notificationRecipient", fields: [recipientUserId], references: [id], onDelete: Cascade)
+  actorUserId      String?
+  type             String
+  title            String
+  body             String
+  entityType       String
+  entityId         String
+  metadata         Json      @default("{}")
+  readAt           DateTime?
+  createdAt        DateTime  @default(now())
+  deduplicationKey String    @unique
+
+  @@index([eventId, recipientUserId, readAt, createdAt])
+  @@index([eventId, recipientUserId, type, createdAt])
+  @@index([recipientUserId, createdAt])
+  @@index([entityType, entityId])
+}
+
+model NotificationPreference {
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  eventId           String
+  event             Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  taskAssignments   Boolean  @default(true)
+  taskUpdates       Boolean  @default(true)
+  deadlineReminders Boolean  @default(true)
+  announcements     Boolean  @default(true)
+  updatedAt         DateTime @updatedAt
+
+  @@unique([userId, eventId])
+}
+
+model NotificationOutbox {
+  id               String    @id @default(cuid())
+  eventId          String
+  event            Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  eventType        String
+  sourceAuditLogId String?
+  payload          Json
+  processingStatus String    @default("pending")
+  attempts         Int       @default(0)
+  nextAttemptAt    DateTime  @default(now())
+  processedAt      DateTime?
+  lastError        String?
+  createdAt        DateTime  @default(now())
+
+  @@index([processingStatus, nextAttemptAt, createdAt])
+  @@index([eventId, createdAt])
+}
+
+model Announcement {
+  id                  String    @id @default(cuid())
+  eventId             String
+  event               Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  authorUserId        String
+  author              User      @relation("announcementAuthor", fields: [authorUserId], references: [id])
+  title               String
+  body                String
+  importance          String    @default("Normal")
+  audienceType        String    @default("event")
+  targetDepartmentIds String[]  @default([])
+  status              String    @default("Draft")
+  publishedAt         DateTime?
+  archivedAt          DateTime?
+  version             Int       @default(1)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([eventId, status, publishedAt])
+  @@index([eventId, archivedAt])
 }

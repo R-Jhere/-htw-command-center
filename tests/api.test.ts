@@ -12,6 +12,12 @@ import {
   getCapturedMail,
   setMailTransportForTests,
 } from "../apps/api/src/mail";
+import {
+  evaluateDeadlineReminders,
+  processNotificationOutbox,
+  runNotificationWorkers,
+  setOutboxHandlerForTests,
+} from "../apps/api/src/notifications";
 const enabled = process.env.RUN_INTEGRATION === "1";
 describe.skipIf(!enabled)(
   "API integration on an isolated test database",
@@ -2202,6 +2208,430 @@ describe.skipIf(!enabled)(
       expect(csvRes.status).toBe(200);
       expect(csvRes.text).toContain('"priority","status"');
       expect(csvRes.text).toContain("Critical Blocked Volunteer Task");
+    });
+
+    it("enforces U3 task notifications, reassignment safety, reminders, announcements RBAC, and outbox retries", async () => {
+      const hash = await bcrypt.hash(password, 4);
+
+      // Create two volunteers in separate departments + second isolated event
+      const volTechUser = await db.user.create({
+        data: {
+          name: "Tech Volunteer U3",
+          email: `vol-tech-${randomUUID()}@example.invalid`,
+          passwordHash: hash,
+          memberships: {
+            create: { eventId, roles: ["Volunteer"], departmentIds: [departmentId] },
+          },
+        },
+      });
+      const volOtherUser = await db.user.create({
+        data: {
+          name: "Finance Volunteer U3",
+          email: `vol-fin-${randomUUID()}@example.invalid`,
+          passwordHash: hash,
+          memberships: {
+            create: { eventId, roles: ["Volunteer"], departmentIds: [otherDepartmentId] },
+          },
+        },
+      });
+      const secondEvent = await db.event.create({
+        data: {
+          name: "Other Event U3",
+          theme: "Isolation",
+          format: "Online",
+          startDate: "2027-04-01",
+          endDate: "2027-04-02",
+        },
+      });
+      await db.membership.create({
+        data: { eventId: secondEvent.id, userId: volTechUser.id, roles: ["Volunteer"], departmentIds: [] },
+      });
+
+      const volTechAgent = request.agent(app);
+      const volOtherAgent = request.agent(app);
+      const techLogin = await volTechAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: volTechUser.email, password });
+      expect(techLogin.status).toBe(200);
+      const volTechCsrf = techLogin.body.csrfToken;
+
+      const otherLogin = await volOtherAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: volOtherUser.email, password });
+      expect(otherLogin.status).toBe(200);
+      const volOtherCsrf = otherLogin.body.csrfToken;
+
+      // Also assign leadUserId on departmentId so Critical/Completed/Blocked reach Department Lead cleanly
+      const leadUser = await db.user.findFirstOrThrow({
+        where: { memberships: { some: { eventId, roles: { has: "Department Lead" } } } },
+      });
+      await db.department.update({
+        where: { id: departmentId },
+        data: { leadUserId: leadUser.id },
+      });
+
+      // 1. Admin creates prerequisite task + Critical assigned task -> outbox delivers task_assigned + task_critical
+      const prereqRes = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "U3 Prerequisite Power",
+          description: "Install generator",
+          phase: "Setup",
+          departmentId,
+          dateBasis: "Fixed",
+          fixedDate: "2027-02-20",
+          status: "Not started",
+          priority: "High",
+        });
+      expect(prereqRes.status).toBe(201);
+
+      const u3TaskRes = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "U3 Critical Stage Audio",
+          description: "Test sound desk",
+          phase: "Finale",
+          departmentId,
+          assignedUserId: volTechUser.id,
+          dateBasis: "Fixed",
+          fixedDate: "2027-02-25",
+          status: "Not started",
+          priority: "Critical",
+        });
+      expect(u3TaskRes.status).toBe(201);
+      const u3Task = u3TaskRes.body;
+
+      // Block via dependency -> then unblock via dependency completion
+      const depAdd = await admin
+        .post(`${base()}/tasks/${u3Task.id}/dependencies`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ dependsOnId: prereqRes.body.id });
+      expect(depAdd.status).toBe(200);
+
+      // Update deadline
+      const patchedTask = await admin
+        .patch(`${base()}/tasks/${u3Task.id}`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          version: u3Task.version,
+          fixedDate: "2027-02-24",
+        });
+      expect(patchedTask.status).toBe(200);
+
+      // Complete prerequisite -> unblocks u3Task automatically
+      const completePrereq = await admin
+        .patch(`${base()}/tasks/${prereqRes.body.id}`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          version: prereqRes.body.version,
+          status: "Completed",
+        });
+      expect(completePrereq.status).toBe(200);
+
+      // Drain outbox synchronously for deterministic test verification
+      await processNotificationOutbox({ eventId });
+
+      const volInbox = await volTechAgent.get(`${base()}/notifications?category=tasks&limit=50`);
+      expect(volInbox.status).toBe(200);
+      const volTypes = volInbox.body.items.map((n: any) => n.type);
+      expect(volTypes).toContain("task_assigned");
+      expect(volTypes).toContain("task_critical");
+      expect(volTypes).toContain("task_blocked");
+      expect(volTypes).toContain("task_deadline_changed");
+      expect(volTypes).toContain("task_unblocked");
+
+      // Department lead received Critical & Blocked notifications
+      const leadInbox = await lead.get(`${base()}/notifications?category=tasks&limit=50`);
+      expect(leadInbox.status).toBe(200);
+      expect(leadInbox.body.items.some((n: any) => n.type === "task_critical")).toBe(true);
+      expect(leadInbox.body.items.some((n: any) => n.type === "task_blocked")).toBe(true);
+
+      // Cross-user isolation & ownership checks
+      const firstNotifId = volInbox.body.items[0].id;
+      const otherMark = await volOtherAgent
+        .patch(`${base()}/notifications/${firstNotifId}/read`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volOtherCsrf);
+      expect(otherMark.status).toBe(404);
+
+      // Cross-event isolation: volTech accessing from secondEvent cannot see event1 notifications
+      const secondEventInbox = await volTechAgent.get(
+        `/api/v1/events/${secondEvent.id}/notifications`,
+      );
+      expect(secondEventInbox.status).toBe(200);
+      expect(secondEventInbox.body.items).toHaveLength(0);
+      const crossEventMark = await volTechAgent
+        .patch(`/api/v1/events/${secondEvent.id}/notifications/${firstNotifId}/read`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volTechCsrf);
+      expect(crossEventMark.status).toBe(404);
+
+      // Mark read + unread-count check
+      const unreadBefore = await volTechAgent.get(`${base()}/notifications/unread-count`);
+      expect(unreadBefore.body.count).toBeGreaterThanOrEqual(5);
+      const markOne = await volTechAgent
+        .patch(`${base()}/notifications/${firstNotifId}/read`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volTechCsrf);
+      expect(markOne.status).toBe(200);
+      const unreadAfterOne = await volTechAgent.get(`${base()}/notifications/unread-count`);
+      expect(unreadAfterOne.body.count).toBe(unreadBefore.body.count - 1);
+
+      // 2. Reassignment revokes old Volunteer link access dynamically
+      const reassignRes = await admin
+        .patch(`${base()}/tasks/${u3Task.id}`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          version: patchedTask.body.version,
+          assignedUserId: volOtherUser.id,
+        });
+      expect(reassignRes.status).toBe(200);
+      await processNotificationOutbox({ eventId });
+
+      const volInboxAfterReassign = await volTechAgent.get(`${base()}/notifications?limit=50`);
+      const u3NotifForFormer = volInboxAfterReassign.body.items.find(
+        (n: any) => n.type === "task_assigned" || n.type === "task_critical",
+      );
+      expect(u3NotifForFormer.entityAccessible).toBe(false);
+      expect(u3NotifForFormer.entityId).toBeNull();
+      expect(u3NotifForFormer.body).toBe("You no longer have access to view details for this task.");
+
+      // Opening task endpoint directly also denies access
+      expect((await volTechAgent.get(`${base()}/tasks/${u3Task.id}`)).status).toBe(404);
+
+      // New assignee received task_reassigned
+      const newAssigneeInbox = await volOtherAgent.get(`${base()}/notifications?limit=20`);
+      expect(
+        newAssigneeInbox.body.items.some(
+          (n: any) => n.type === "task_reassigned" && n.entityId === u3Task.id && n.entityAccessible,
+        ),
+      ).toBe(true);
+
+      // Mark all read for volTech
+      const markAllRes = await volTechAgent
+        .post(`${base()}/notifications/mark-all-read`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volTechCsrf);
+      expect(markAllRes.status).toBe(200);
+      expect((await volTechAgent.get(`${base()}/notifications/unread-count`)).body.count).toBe(0);
+
+      // 3. Deadline reminders: idempotency, critical+overdue, and deadline-change re-evaluation
+      const reminderNow = new Date("2027-02-26T10:00:00Z"); // Past 2027-02-24 in Asia/Kolkata
+      const rem1 = await evaluateDeadlineReminders({ eventId, now: reminderNow });
+      expect(rem1.created).toBeGreaterThanOrEqual(1);
+      const rem2 = await evaluateDeadlineReminders({ eventId, now: reminderNow });
+      expect(rem2.created).toBe(0);
+
+      const newAssigneeReminders = await volOtherAgent.get(
+        `${base()}/notifications?category=reminders`,
+      );
+      expect(
+        newAssigneeReminders.body.items.some(
+          (n: any) => n.type === "task_reminder_critical_overdue" && n.entityId === u3Task.id,
+        ),
+      ).toBe(true);
+
+      // Move deadline to tomorrow -> reminder window updates cleanly
+      const updatedForTomorrow = await admin
+        .patch(`${base()}/tasks/${u3Task.id}`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          version: reassignRes.body.version,
+          fixedDate: "2027-02-27",
+        });
+      expect(updatedForTomorrow.status).toBe(200);
+      const rem3 = await evaluateDeadlineReminders({ eventId, now: reminderNow });
+      expect(rem3.created).toBeGreaterThanOrEqual(1);
+
+      // 4. Preferences + Announcements RBAC, XSS safety, and Urgent bypass
+      const prefRes = await volOtherAgent
+        .patch(`${base()}/notification-preferences`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volOtherCsrf)
+        .send({ announcements: false });
+      expect(prefRes.status).toBe(200);
+      expect(prefRes.body.announcements).toBe(false);
+
+      // Volunteer cannot create announcements
+      const volCreateAnn = await volTechAgent
+        .post(`${base()}/announcements`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volTechCsrf)
+        .send({
+          title: "Unauthorized",
+          body: "Should fail",
+          importance: "Normal",
+          audienceType: "event",
+        });
+      expect(volCreateAnn.status).toBe(403);
+
+      // Department Lead cannot publish event-wide or target unowned department
+      const leadEventWide = await lead
+        .post(`${base()}/announcements`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", leadCsrf)
+        .send({
+          title: "Lead event wide",
+          body: "Blocked",
+          importance: "Normal",
+          audienceType: "event",
+        });
+      expect(leadEventWide.status).toBe(403);
+
+      const leadOtherDept = await lead
+        .post(`${base()}/announcements`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", leadCsrf)
+        .send({
+          title: "Lead wrong dept",
+          body: "Blocked",
+          importance: "Normal",
+          audienceType: "departments",
+          targetDepartmentIds: [otherDepartmentId],
+        });
+      expect(leadOtherDept.status).toBe(403);
+
+      // Department Lead can draft & publish to own department (departmentId)
+      const leadDeptAnn = await lead
+        .post(`${base()}/announcements`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", leadCsrf)
+        .send({
+          title: "Tech Dept Briefing <script>alert(1)</script>",
+          body: "Meet at Lab 2.",
+          importance: "Normal",
+          audienceType: "departments",
+          targetDepartmentIds: [departmentId],
+        });
+      expect(leadDeptAnn.status).toBe(201);
+      const leadPub = await lead
+        .post(`${base()}/announcements/${leadDeptAnn.body.id}/publish`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", leadCsrf)
+        .send({ version: leadDeptAnn.body.version });
+      expect(leadPub.status).toBe(200);
+      expect(leadPub.body.status).toBe("Published");
+
+      // Published announcement cannot be edited again
+      expect(
+        (
+          await lead
+            .patch(`${base()}/announcements/${leadDeptAnn.body.id}`)
+            .set("Origin", origin)
+            .set("X-CSRF-Token", leadCsrf)
+            .send({
+              title: "Tampered",
+              body: "No",
+              audienceType: "departments",
+              targetDepartmentIds: [departmentId],
+              version: leadPub.body.version,
+            })
+        ).status,
+      ).toBe(409);
+
+      // Admin publishes an Urgent event-wide announcement -> reaches volOtherUser even though announcements=false!
+      const urgentDraft = await admin
+        .post(`${base()}/announcements`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "Power Maintenance Cutoff",
+          body: "Main hall circuits off at 18:00.",
+          importance: "Urgent",
+          audienceType: "event",
+        });
+      expect(urgentDraft.status).toBe(201);
+      const urgentPub = await admin
+        .post(`${base()}/announcements/${urgentDraft.body.id}/publish`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ version: urgentDraft.body.version });
+      expect(urgentPub.status).toBe(200);
+
+      await processNotificationOutbox({ eventId });
+
+      // Tech volunteer sees dept announcement + Urgent event announcement; Finance volunteer sees Urgent event-wide ONLY (not Tech dept one!)
+      const techAnns = await volTechAgent.get(`${base()}/announcements`);
+      expect(techAnns.body.items.some((a: any) => a.id === leadDeptAnn.body.id)).toBe(true);
+      expect(techAnns.body.items.some((a: any) => a.id === urgentDraft.body.id)).toBe(true);
+
+      const otherAnns = await volOtherAgent.get(`${base()}/announcements`);
+      expect(otherAnns.body.items.some((a: any) => a.id === leadDeptAnn.body.id)).toBe(false);
+      expect(otherAnns.body.items.some((a: any) => a.id === urgentDraft.body.id)).toBe(true);
+
+      const otherUrgentInbox = await volOtherAgent.get(
+        `${base()}/notifications?category=announcements`,
+      );
+      expect(
+        otherUrgentInbox.body.items.some(
+          (n: any) => n.entityId === urgentDraft.body.id && n.metadata.importance === "Urgent",
+        ),
+      ).toBe(true);
+
+      // 5. Outbox concurrent claiming & failure retry / dead-letter recovery
+      const testOutbox = await db.notificationOutbox.create({
+        data: {
+          eventId,
+          eventType: "announcement_published",
+          payload: { announcementId: urgentDraft.body.id },
+          processingStatus: "pending",
+          attempts: 0,
+        },
+      });
+      try {
+        // Simulated transient failure -> marks status=failed with attempts=1
+        setOutboxHandlerForTests(async () => {
+          throw new Error("Simulated transient mail/db outage");
+        });
+        const failRun = await processNotificationOutbox({ eventId });
+        expect(failRun.failed).toBe(1);
+        const failedRow = await db.notificationOutbox.findUniqueOrThrow({
+          where: { id: testOutbox.id },
+        });
+        expect(failedRow.processingStatus).toBe("failed");
+        expect(failedRow.attempts).toBe(1);
+        expect(failedRow.lastError).toContain("Simulated transient");
+
+        // Advance nextAttemptAt back to now so retry picks it up immediately, restore normal handler, and run two concurrent workers
+        await db.notificationOutbox.update({
+          where: { id: testOutbox.id },
+          data: { nextAttemptAt: new Date(Date.now() - 1000) },
+        });
+        setOutboxHandlerForTests(null);
+        const [w1, w2] = await Promise.all([
+          processNotificationOutbox({ eventId }),
+          processNotificationOutbox({ eventId }),
+        ]);
+        expect(w1.claimed + w2.claimed).toBe(1);
+        expect(w1.processed + w2.processed).toBe(1);
+        const recoveredRow = await db.notificationOutbox.findUniqueOrThrow({
+          where: { id: testOutbox.id },
+        });
+        expect(recoveredRow.processingStatus).toBe("processed");
+      } finally {
+        setOutboxHandlerForTests(null);
+      }
+
+      // Trigger reminder endpoint directly as Super Admin
+      const runRemEndpoint = await admin
+        .post(`${base()}/notifications/run-reminders`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({});
+      expect(runRemEndpoint.status).toBe(200);
+      expect(await volTechAgent.get(`${base()}/announcements`)).toBeTruthy();
+      expect(await runNotificationWorkers({ eventId })).toBeTruthy();
     });
 
     it("supports shared campus-NAT logins while rate-limiting single-account brute force, distributed spraying, and invalid invitations", async () => {

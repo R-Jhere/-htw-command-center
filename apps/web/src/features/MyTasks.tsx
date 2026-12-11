@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpRight, CheckSquare, Search } from "lucide-react";
 import {
@@ -41,10 +41,14 @@ export function MyTasks({
   eventId,
   access,
   notify,
+  focusedTaskId,
+  onClearFocus,
 }: {
   eventId: string;
   access: any;
   notify: (s: string) => void;
+  focusedTaskId?: string | null;
+  onClearFocus?: () => void;
 }) {
   const [preset, setPreset] = useState<PresetKey>("all");
   const [query, setQuery] = useState("");
@@ -58,6 +62,26 @@ export function MyTasks({
   const [error, setError] = useState("");
 
   const base = `/events/${eventId}`;
+  useEffect(() => {
+    if (!focusedTaskId) return;
+    let cancelled = false;
+    void api(`${base}/tasks/${focusedTaskId}`)
+      .then((item) => {
+        if (!cancelled) {
+          setDetail(item);
+          onClearFocus?.();
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          notify(err?.message || "This task is no longer accessible.");
+          onClearFocus?.();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [base, focusedTaskId]);
   const canEdit = !!scope(access, "tasks", "edit");
   const isLimitedEdit = ["assigned", "own"].includes(
     String(scope(access, "tasks", "edit")),

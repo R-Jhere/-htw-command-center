@@ -193,7 +193,8 @@ export type Module =
   | "users"
   | "activity"
   | "settings"
-  | "reports";
+  | "reports"
+  | "announcements";
 export const eventSchema = z
   .object({
     name: text,
@@ -617,6 +618,7 @@ export const permissionModules = [
   "funding",
   "vendors",
   "documents",
+  "announcements",
   "activity",
   "reports",
   "imports",
@@ -646,7 +648,7 @@ export const permissionSchema = z
   .superRefine((p, ctx) => {
     if (
       p.scope === "department" &&
-      !["departments", "volunteers", "tasks", "documents"].includes(p.module)
+      !["departments", "volunteers", "tasks", "documents", "announcements"].includes(p.module)
     )
       ctx.addIssue({
         code: "custom",
@@ -735,6 +737,12 @@ export function scopes(
   )
     result.push("department");
   if (
+    access.roles.includes("Department Lead") &&
+    module === "announcements" &&
+    ["view", "create", "edit", "archive"].includes(action)
+  )
+    result.push("department");
+  if (
     access.roles.includes("Volunteer") &&
     module === "tasks" &&
     ["view", "edit"].includes(action)
@@ -747,6 +755,8 @@ export function scopes(
   )
     result.push("all");
   if (action === "view" && module === "settings") result.push("all");
+  if (action === "view" && module === "announcements" && access.roles.length > 0)
+    result.push("department");
   return [...new Set(result)];
 }
 export function scope(access: Access, module: string, action: string) {
@@ -1401,7 +1411,11 @@ export function extractTaskDomainEvents(
   const events: string[] = [];
   if (!before) {
     if (after.assignedUserId) events.push("task_assigned");
+    if (normalizeTaskPriority(after.priority) === "Critical") {
+      events.push("priority_changed");
+    }
     if (after.status === "Completed") events.push("task_completed");
+    if (after.status === "Blocked") events.push("task_blocked");
     return events;
   }
   const prevAssignee = before.assignedUserId || null;
@@ -1428,6 +1442,606 @@ export function extractTaskDomainEvents(
     before.isDependencyBlocked !== after.isDependencyBlocked
   ) {
     events.push(after.isDependencyBlocked ? "task_blocked" : "task_unblocked");
+  } else if (before.status !== after.status) {
+    if (after.status === "Blocked") events.push("task_blocked");
+    else if (before.status === "Blocked" && !after.isDependencyBlocked) {
+      events.push("task_unblocked");
+    }
   }
   return events;
+}
+
+export const notificationTypes = [
+  "task_assigned",
+  "task_reassigned",
+  "task_critical",
+  "task_deadline_changed",
+  "task_status_changed",
+  "task_completed",
+  "task_blocked",
+  "task_unblocked",
+  "task_reminder_24h",
+  "task_reminder_due_today",
+  "task_reminder_overdue",
+  "task_reminder_critical_overdue",
+  "announcement",
+] as const;
+export type NotificationType = (typeof notificationTypes)[number];
+
+export const announcementImportances = ["Normal", "Important", "Urgent"] as const;
+export type AnnouncementImportance = (typeof announcementImportances)[number];
+
+export const announcementAudienceTypes = ["event", "departments"] as const;
+export type AnnouncementAudienceType = (typeof announcementAudienceTypes)[number];
+
+export const announcementStatuses = ["Draft", "Published", "Archived"] as const;
+export type AnnouncementStatus = (typeof announcementStatuses)[number];
+
+export const announcementSchema = z
+  .object({
+    title: z.string().trim().min(1, "Title is required").max(240),
+    body: z.string().trim().min(1, "Message is required").max(8000),
+    importance: z.enum(announcementImportances).default("Normal"),
+    audienceType: z.enum(announcementAudienceTypes).default("event"),
+    targetDepartmentIds: z
+      .array(z.string().trim().min(1).max(100))
+      .max(50)
+      .default([]),
+  })
+  .transform((val) => ({
+    ...val,
+    targetDepartmentIds:
+      val.audienceType === "event"
+        ? []
+        : [...new Set(val.targetDepartmentIds)],
+  }))
+  .superRefine((val, ctx) => {
+    if (val.audienceType === "departments" && val.targetDepartmentIds.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["targetDepartmentIds"],
+        message: "Select at least one target department",
+      });
+    }
+  });
+
+export const notificationPreferenceSchema = z.object({
+  taskAssignments: z.boolean(),
+  taskUpdates: z.boolean(),
+  deadlineReminders: z.boolean(),
+  announcements: z.boolean(),
+});
+export type NotificationPreferenceState = z.infer<
+  typeof notificationPreferenceSchema
+>;
+
+export type NotificationCategory =
+  | "taskAssignments"
+  | "taskUpdates"
+  | "deadlineReminders"
+  | "announcements"
+  | "essential";
+
+export function notificationCategoryForType(
+  type: string,
+  metadata?: Record<string, unknown> | null,
+): NotificationCategory {
+  if (type === "task_assigned" || type === "task_reassigned") {
+    return "taskAssignments";
+  }
+  if (
+    type === "task_reminder_24h" ||
+    type === "task_reminder_due_today" ||
+    type === "task_reminder_overdue" ||
+    type === "task_reminder_critical_overdue"
+  ) {
+    return "deadlineReminders";
+  }
+  if (type === "announcement") {
+    return metadata && metadata.importance === "Urgent"
+      ? "essential"
+      : "announcements";
+  }
+  return "taskUpdates";
+}
+
+export function shouldDeliverNotification(
+  type: string,
+  metadata: Record<string, unknown> | null | undefined,
+  preferences?: Partial<NotificationPreferenceState> | null,
+): boolean {
+  const category = notificationCategoryForType(type, metadata);
+  if (category === "essential") return true;
+  if (!preferences) return true;
+  return preferences[category] !== false;
+}
+
+export function buildNotificationDeduplicationKey(params: {
+  kind: "task" | "reminder" | "announcement";
+  eventId: string;
+  recipientUserId: string;
+  type: string;
+  sourceKey: string;
+}): string {
+  return `${params.kind}:${params.eventId}:${params.recipientUserId}:${params.type}:${params.sourceKey}`;
+}
+
+export function canAccessTaskNotification(
+  access: Access,
+  task: {
+    assignedUserId?: string | null;
+    departmentId?: string | null;
+    createdBy?: string | null;
+    archived?: boolean;
+  } | null,
+): boolean {
+  if (!task || task.archived) return false;
+  const allowed = scopes(access, "tasks", "view");
+  if (!allowed.length) return false;
+  if (allowed.includes("all")) return true;
+  for (const s of allowed) {
+    if (
+      s === "department" &&
+      task.departmentId &&
+      access.departmentIds.includes(task.departmentId)
+    ) {
+      return true;
+    }
+    if (s === "assigned" && task.assignedUserId === access.userId) {
+      return true;
+    }
+    if (s === "own" && task.createdBy === access.userId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function canManageAnnouncement(
+  access: Access,
+  action: "create" | "edit" | "archive",
+  announcement: {
+    audienceType: string;
+    targetDepartmentIds?: string[];
+    authorUserId?: string;
+  },
+): boolean {
+  const allowed = [
+    ...scopes(access, "announcements", action),
+    ...scopes(access, "announcements", "manage"),
+  ];
+  if (!allowed.length) return false;
+  if (allowed.includes("all")) return true;
+  if (announcement.audienceType === "event") return false;
+  const targets = announcement.targetDepartmentIds || [];
+  if (!targets.length) return false;
+  if (allowed.includes("department")) {
+    const withinDepts = targets.every((id) => access.departmentIds.includes(id));
+    if (!withinDepts) return false;
+    if (
+      action !== "create" &&
+      announcement.authorUserId &&
+      announcement.authorUserId !== access.userId &&
+      !scopes(access, "announcements", "manage").includes("department")
+    ) {
+      return targets.some((id) => access.departmentIds.includes(id));
+    }
+    return true;
+  }
+  if (allowed.includes("own")) {
+    return (
+      announcement.authorUserId === access.userId &&
+      targets.every((id) => access.departmentIds.includes(id))
+    );
+  }
+  return false;
+}
+
+export function canViewAnnouncement(
+  access: Access,
+  announcement: {
+    status: string;
+    audienceType: string;
+    targetDepartmentIds?: string[];
+    authorUserId?: string;
+  },
+): boolean {
+  const viewScopes = scopes(access, "announcements", "view");
+  if (!viewScopes.length) return false;
+  const editScopes = [
+    ...scopes(access, "announcements", "create"),
+    ...scopes(access, "announcements", "edit"),
+    ...scopes(access, "announcements", "manage"),
+  ];
+  if (viewScopes.includes("all") || editScopes.includes("all")) return true;
+
+  if (announcement.status !== "Published") {
+    if (!editScopes.length) return false;
+    if (announcement.authorUserId === access.userId) return true;
+    if (editScopes.includes("department") && announcement.audienceType === "departments") {
+      return (announcement.targetDepartmentIds || []).some((id) =>
+        access.departmentIds.includes(id),
+      );
+    }
+    return false;
+  }
+
+  if (announcement.audienceType === "event") return true;
+  return (announcement.targetDepartmentIds || []).some((id) =>
+    access.departmentIds.includes(id),
+  );
+}
+
+export function sanitizeAnnouncementAudience<
+  T extends {
+    audienceType: string;
+    targetDepartmentIds?: string[];
+    authorUserId?: string;
+  },
+>(access: Access, announcement: T): T {
+  const isAdmin =
+    scopes(access, "announcements", "manage").includes("all") ||
+    scopes(access, "announcements", "edit").includes("all") ||
+    scopes(access, "announcements", "view").includes("all");
+  if (
+    isAdmin ||
+    announcement.authorUserId === access.userId ||
+    announcement.audienceType === "event"
+  ) {
+    return announcement;
+  }
+  return {
+    ...announcement,
+    targetDepartmentIds: (announcement.targetDepartmentIds || []).filter((id) =>
+      access.departmentIds.includes(id),
+    ),
+  };
+}
+
+export type NotificationMemberCandidate = {
+  userId: string;
+  status: string;
+  access: Access;
+};
+
+export type NotificationIntent = {
+  recipientUserId: string;
+  type: NotificationType;
+  title: string;
+  body: string;
+  entityType: "task" | "announcement";
+  entityId: string;
+  metadata: Record<string, unknown>;
+};
+
+export function resolveTaskNotificationIntents(params: {
+  domainEvents: string[];
+  before: {
+    assignedUserId?: string | null;
+    priority?: string | null;
+    deadline?: string | null;
+    status?: string;
+  } | null;
+  after: {
+    id: string;
+    title: string;
+    assignedUserId?: string | null;
+    departmentId?: string | null;
+    createdBy?: string | null;
+    priority?: string | null;
+    deadline?: string | null;
+    status: string;
+    archived?: boolean;
+  };
+  actorUserId?: string | null;
+  members: NotificationMemberCandidate[];
+  departmentLeadUserId?: string | null;
+}): NotificationIntent[] {
+  const { domainEvents, before, after, actorUserId, members, departmentLeadUserId } =
+    params;
+  if (!after || after.archived || !domainEvents.length) return [];
+
+  const activeMembers = new Map(
+    members
+      .filter((m) => m.status === "Active")
+      .map((m) => [m.userId, m]),
+  );
+
+  const canReceiveTask = (uid?: string | null): NotificationMemberCandidate | null => {
+    if (!uid) return null;
+    if (actorUserId && uid === actorUserId) return null;
+    const member = activeMembers.get(uid);
+    if (!member) return null;
+    if (!canAccessTaskNotification(member.access, after)) return null;
+    return member;
+  };
+
+  const intents: NotificationIntent[] = [];
+  const seen = new Set<string>();
+  const pushIntent = (intent: NotificationIntent) => {
+    const k = `${intent.recipientUserId}:${intent.type}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    intents.push(intent);
+  };
+
+  const afterPriority = normalizeTaskPriority(after.priority);
+  const beforePriority = before ? normalizeTaskPriority(before.priority) : null;
+  const assignee = canReceiveTask(after.assignedUserId);
+  const lead =
+    departmentLeadUserId && departmentLeadUserId !== after.assignedUserId
+      ? canReceiveTask(departmentLeadUserId)
+      : null;
+
+  for (const evt of domainEvents) {
+    if (evt === "task_assigned") {
+      if (assignee) {
+        pushIntent({
+          recipientUserId: assignee.userId,
+          type: "task_assigned",
+          title: "Task assigned to you",
+          body: after.title,
+          entityType: "task",
+          entityId: after.id,
+          metadata: {
+            priority: afterPriority,
+            deadline: after.deadline || null,
+            status: after.status,
+          },
+        });
+      }
+    } else if (evt === "task_reassigned") {
+      if (assignee) {
+        pushIntent({
+          recipientUserId: assignee.userId,
+          type: "task_reassigned",
+          title: "Task reassigned to you",
+          body: after.title,
+          entityType: "task",
+          entityId: after.id,
+          metadata: {
+            priority: afterPriority,
+            deadline: after.deadline || null,
+            status: after.status,
+          },
+        });
+      }
+      const prevUid = before?.assignedUserId || null;
+      if (prevUid && prevUid !== after.assignedUserId && prevUid !== actorUserId) {
+        const prevMember = activeMembers.get(prevUid);
+        if (prevMember) {
+          const stillCanView = canAccessTaskNotification(prevMember.access, after);
+          pushIntent({
+            recipientUserId: prevUid,
+            type: "task_reassigned",
+            title: "Task reassigned",
+            body: stillCanView
+              ? `${after.title} was reassigned to another organizer.`
+              : "A task previously assigned to you was reassigned to another organizer.",
+            entityType: "task",
+            entityId: after.id,
+            metadata: {
+              reassignedAway: true,
+              restricted: !stillCanView,
+            },
+          });
+        }
+      }
+    } else if (evt === "priority_changed" && afterPriority === "Critical" && beforePriority !== "Critical") {
+      for (const recipient of [assignee, lead]) {
+        if (!recipient) continue;
+        pushIntent({
+          recipientUserId: recipient.userId,
+          type: "task_critical",
+          title: "Critical task priority",
+          body: `${after.title} is marked Critical priority.`,
+          entityType: "task",
+          entityId: after.id,
+          metadata: {
+            priority: afterPriority,
+            deadline: after.deadline || null,
+            status: after.status,
+          },
+        });
+      }
+    } else if (evt === "deadline_changed") {
+      if (assignee) {
+        pushIntent({
+          recipientUserId: assignee.userId,
+          type: "task_deadline_changed",
+          title: "Task deadline updated",
+          body: after.deadline
+            ? `${after.title} is now due ${after.deadline}.`
+            : `${after.title} no longer has a fixed deadline.`,
+          entityType: "task",
+          entityId: after.id,
+          metadata: {
+            priority: afterPriority,
+            deadline: after.deadline || null,
+          },
+        });
+      }
+    } else if (evt === "status_changed") {
+      const target = assignee || lead;
+      if (target) {
+        pushIntent({
+          recipientUserId: target.userId,
+          type: "task_status_changed",
+          title: "Task status updated",
+          body: `${after.title} moved to ${after.status}.`,
+          entityType: "task",
+          entityId: after.id,
+          metadata: { status: after.status, priority: afterPriority },
+        });
+      }
+    } else if (evt === "task_completed") {
+      for (const recipient of [assignee, lead]) {
+        if (!recipient) continue;
+        pushIntent({
+          recipientUserId: recipient.userId,
+          type: "task_completed",
+          title: "Task completed",
+          body: `${after.title} was marked Completed.`,
+          entityType: "task",
+          entityId: after.id,
+          metadata: { status: "Completed", priority: afterPriority },
+        });
+      }
+    } else if (evt === "task_blocked") {
+      for (const recipient of [assignee, lead]) {
+        if (!recipient) continue;
+        pushIntent({
+          recipientUserId: recipient.userId,
+          type: "task_blocked",
+          title:
+            afterPriority === "Critical"
+              ? "Critical task blocked"
+              : "Task blocked",
+          body: `${after.title} is blocked and needs attention.`,
+          entityType: "task",
+          entityId: after.id,
+          metadata: { priority: afterPriority, blocked: true },
+        });
+      }
+    } else if (evt === "task_unblocked") {
+      if (assignee) {
+        pushIntent({
+          recipientUserId: assignee.userId,
+          type: "task_unblocked",
+          title: "Task unblocked",
+          body: `${after.title} is no longer blocked.`,
+          entityType: "task",
+          entityId: after.id,
+          metadata: { priority: afterPriority, blocked: false },
+        });
+      }
+    }
+  }
+  return intents;
+}
+
+export function resolveAnnouncementRecipients(
+  announcement: {
+    id: string;
+    audienceType: string;
+    targetDepartmentIds?: string[];
+    authorUserId: string;
+  },
+  members: NotificationMemberCandidate[],
+): string[] {
+  const targetDepts = new Set(announcement.targetDepartmentIds || []);
+  const recipients: string[] = [];
+  for (const m of members) {
+    if (m.status !== "Active") continue;
+    if (m.userId === announcement.authorUserId) continue;
+    if (announcement.audienceType === "event") {
+      recipients.push(m.userId);
+      continue;
+    }
+    if (m.access.departmentIds.some((d) => targetDepts.has(d))) {
+      recipients.push(m.userId);
+    }
+  }
+  return recipients;
+}
+
+export type ReminderMatch = {
+  type:
+    | "task_reminder_24h"
+    | "task_reminder_due_today"
+    | "task_reminder_overdue"
+    | "task_reminder_critical_overdue";
+  title: string;
+  body: string;
+  windowKey: string;
+};
+
+export function evaluateTaskReminderWindows(
+  task: {
+    id: string;
+    title: string;
+    status: string;
+    priority?: string | null;
+    deadline?: string | null;
+    assignedUserId?: string | null;
+    archived?: boolean;
+  },
+  options?: { now?: Date; timeZone?: string | null },
+): ReminderMatch[] {
+  if (
+    !task ||
+    task.archived ||
+    !task.assignedUserId ||
+    !task.deadline?.trim() ||
+    ["Completed", "Cancelled"].includes(task.status)
+  ) {
+    return [];
+  }
+  const now = options?.now ?? new Date();
+  const tz = resolveTimeZone(options?.timeZone);
+  const priority = normalizeTaskPriority(task.priority);
+  const rawDeadline = task.deadline.trim();
+  const dl = classifyTaskDeadline(task, { now, timeZone: tz });
+  const results: ReminderMatch[] = [];
+
+  if (dl.isOverdue) {
+    if (priority === "Critical") {
+      results.push({
+        type: "task_reminder_critical_overdue",
+        title: "Critical task overdue",
+        body: `${task.title} is Critical priority and ${dl.dueLabel}.`,
+        windowKey: `critical_overdue:${rawDeadline}:${tz}`,
+      });
+    } else {
+      results.push({
+        type: "task_reminder_overdue",
+        title: "Task overdue",
+        body: `${task.title} is ${dl.dueLabel}.`,
+        windowKey: `overdue:${rawDeadline}:${tz}`,
+      });
+    }
+    return results;
+  }
+
+  if (dl.isDueToday) {
+    results.push({
+      type: "task_reminder_due_today",
+      title: "Task due today",
+      body: `${task.title} is ${dl.dueLabel}.`,
+      windowKey: `due_today:${rawDeadline}:${tz}`,
+    });
+    return results;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawDeadline)) {
+    const todayLocal = formatDateInTimeZone(now, tz);
+    const diffDays = Math.round(
+      (Date.parse(rawDeadline + "T00:00:00Z") -
+        Date.parse(todayLocal + "T00:00:00Z")) /
+        86400000,
+    );
+    if (diffDays === 1) {
+      results.push({
+        type: "task_reminder_24h",
+        title: "Task due within 24 hours",
+        body: `${task.title} is due tomorrow (${rawDeadline}).`,
+        windowKey: `due_24h:${rawDeadline}:${tz}`,
+      });
+    }
+  } else {
+    const dueMs = Date.parse(rawDeadline);
+    if (!Number.isNaN(dueMs)) {
+      const diffHours = (dueMs - now.getTime()) / 3600000;
+      if (diffHours > 0 && diffHours <= 24) {
+        results.push({
+          type: "task_reminder_24h",
+          title: "Task due within 24 hours",
+          body: `${task.title} is ${dl.dueLabel}.`,
+          windowKey: `due_24h:${rawDeadline}:${tz}`,
+        });
+      }
+    }
+  }
+
+  return results;
 }

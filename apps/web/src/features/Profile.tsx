@@ -11,6 +11,7 @@ import {
 import { api, qc } from "../lib/api";
 import { Badge, ErrorBox } from "../components/ui";
 import { PanelTitle } from "./Dashboard";
+import { NotificationPreferencesSection } from "./Notifications";
 
 export function ProfileAvatar({
   name,
@@ -488,6 +489,12 @@ export function Profile({
           </div>
         </section>
       </div>
+      {membership?.eventId && (
+        <NotificationPreferencesSection
+          eventId={membership.eventId}
+          notify={(s) => notify?.(s)}
+        />
+      )}
     </div>
   );
 }

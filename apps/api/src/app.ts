@@ -71,6 +71,11 @@ import {
 } from "../../../packages/shared/domain";
 import { syncPlanningBudget, syncSponsor, allRecords } from "./services";
 import { registerOperations } from "./operations";
+import {
+  enqueueOutboxEvent,
+  registerNotificationRoutes,
+  scheduleOutboxKick,
+} from "./notifications";
 export const app = express();
 app.disable("x-powered-by");
 if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
@@ -1372,19 +1377,44 @@ router.patch(
         data: { ...data, version: { increment: 1 } },
       });
       if (!changed.count) fail("Settings changed. Refresh and try again.", 409);
+      let deadlineUpdates = 0;
       const tasks = await tx.task.findMany({
-        where: { eventId: req.eventId, dateBasis: { not: "Fixed" } },
+        where: { eventId: req.eventId, dateBasis: { not: "Fixed" }, archived: false },
       });
-      for (const task of tasks)
+      for (const task of tasks) {
+        const nextDeadline = deadline(task, data);
         await tx.task.update({
           where: { id: task.id },
-          data: { deadline: deadline(task, data), version: { increment: 1 } },
+          data: { deadline: nextDeadline, version: { increment: 1 } },
         });
+        if ((task.deadline || null) !== (nextDeadline || null)) {
+          deadlineUpdates += 1;
+          await enqueueOutboxEvent(tx, {
+            eventId: req.eventId!,
+            eventType: "task_domain_event",
+            payload: {
+              taskId: task.id,
+              actorUserId: req.user!.id,
+              domainEvents: ["deadline_changed"],
+              before: {
+                assignedUserId: task.assignedUserId,
+                priority: task.priority,
+                deadline: task.deadline,
+                status: task.status,
+              },
+            },
+          });
+        }
+      }
       await syncPlanningBudget(tx, req.eventId!);
       await audit(tx, req, "update", "settings", req.eventId!, before, data);
-      return tx.event.findUnique({ where: { id: req.eventId } });
+      return {
+        event: await tx.event.findUnique({ where: { id: req.eventId } }),
+        deadlineUpdates,
+      };
     });
-    res.json(result);
+    if (result.deadlineUpdates > 0) scheduleOutboxKick(req.eventId!);
+    res.json(result.event);
   }),
 );
 router.get(
@@ -2050,40 +2080,66 @@ router.post(
     if (["assigned", "own"].includes(String(scope(req.access!, "tasks", "edit"))))
       fail("You may only update task progress", 403);
     const dependsOnId = z.string().parse(req.body.dependsOnId);
-    res.json(
-      await serial(async (tx) => {
-        const task = await record(
-          req,
-          "tasks",
-          String(req.params.id),
-          "edit",
-          tx,
-        );
-        await record(req, "tasks", dependsOnId, "view", tx);
-        const edges = await tx.taskDependency.findMany({
-          where: { task: { eventId: req.eventId } },
+    let shouldKickOutbox = false;
+    const edgeResult = await serial(async (tx) => {
+      const task = await record(
+        req,
+        "tasks",
+        String(req.params.id),
+        "edit",
+        tx,
+      );
+      const depTask = await record(req, "tasks", dependsOnId, "view", tx);
+      const edges = await tx.taskDependency.findMany({
+        where: { task: { eventId: req.eventId } },
+      });
+      const seen = new Set<string>();
+      const visit = (id: string): boolean => {
+        if (id === task.id) return true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return edges
+          .filter((e: any) => e.taskId === id)
+          .some((e: any) => visit(e.dependsOnId));
+      };
+      if (visit(dependsOnId)) fail("Dependency would create a cycle");
+      const edge = await tx.taskDependency.create({
+        data: { taskId: task.id, dependsOnId },
+      });
+      const wasDepBlocked = computeTaskBlocking(task).isDependencyBlocked;
+      const newlyUnresolved =
+        !wasDepBlocked &&
+        !depTask.archived &&
+        depTask.status !== "Completed" &&
+        depTask.status !== "Cancelled";
+      const domainEvents = newlyUnresolved ? ["task_blocked"] : [];
+      const auditRow = await audit(tx, req, "dependency", "tasks", task.id, undefined, {
+        ...edge,
+        domainEvents,
+      });
+      if (domainEvents.length) {
+        shouldKickOutbox = true;
+        await enqueueOutboxEvent(tx, {
+          eventId: req.eventId!,
+          eventType: "task_domain_event",
+          sourceAuditLogId: auditRow.id,
+          payload: {
+            taskId: task.id,
+            actorUserId: req.user!.id,
+            domainEvents,
+            before: {
+              assignedUserId: task.assignedUserId,
+              priority: task.priority,
+              deadline: task.deadline,
+              status: task.status,
+            },
+          },
         });
-        const seen = new Set<string>();
-        const visit = (id: string): boolean => {
-          if (id === task.id) return true;
-          if (seen.has(id)) return false;
-          seen.add(id);
-          return edges
-            .filter((e: any) => e.taskId === id)
-            .some((e: any) => visit(e.dependsOnId));
-        };
-        if (visit(dependsOnId)) fail("Dependency would create a cycle");
-        const edge = await tx.taskDependency.create({
-          data: { taskId: task.id, dependsOnId },
-        });
-        const wasDepBlocked = computeTaskBlocking(task).isDependencyBlocked;
-        await audit(tx, req, "dependency", "tasks", task.id, undefined, {
-          ...edge,
-          domainEvents: wasDepBlocked ? [] : ["task_blocked"],
-        });
-        return edge;
-      }),
-    );
+      }
+      return edge;
+    });
+    if (shouldKickOutbox) scheduleOutboxKick(req.eventId!);
+    res.json(edgeResult);
   }),
 );
 router.post(
@@ -2496,6 +2552,13 @@ registerOperations(router, {
   serial,
   enrichTasksForEvent,
 });
+registerNotificationRoutes(router, {
+  wrap,
+  fail,
+  audit,
+  requireAccess,
+  serial,
+});
 for (const [module, model] of Object.entries(models)) {
   router.get(
     "/" + module,
@@ -2792,168 +2855,238 @@ for (const [module, model] of Object.entries(models)) {
         (data.approvedPaise != null || data.status === "Approved")
       )
         requireAccess(req, "budget", "approve");
-      res.status(201).json(
-        await db.$transaction(async (tx) => {
-          await relations(req, module, data, tx);
-          if (
-            access === "department" &&
-            module === "tasks" &&
-            !data.departmentId
-          )
-            fail("An assigned department is required");
-          if (module === "tasks") {
-            data.priority = normalizeTaskPriority(data.priority);
-            data.deadline = deadline(
-              data,
-              await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
-            );
-          }
-          if (module === "tasks" && data.status === "Completed")
-            data.completedAt = new Date();
-          if (module === "expenses") {
-            data.createdBy = req.user!.id;
-            data.status = "Draft";
-          }
-          const item = await (tx as any)[model].create({
-            data: { ...data, eventId: req.eventId, createdBy: req.user!.id },
-            ...(module === "tasks" ? { include: includes.tasks } : {}),
+      let kickOutbox = false;
+      const created = await db.$transaction(async (tx) => {
+        await relations(req, module, data, tx);
+        if (
+          access === "department" &&
+          module === "tasks" &&
+          !data.departmentId
+        )
+          fail("An assigned department is required");
+        if (module === "tasks") {
+          data.priority = normalizeTaskPriority(data.priority);
+          data.deadline = deadline(
+            data,
+            await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
+          );
+        }
+        if (module === "tasks" && data.status === "Completed")
+          data.completedAt = new Date();
+        if (module === "expenses") {
+          data.createdBy = req.user!.id;
+          data.status = "Draft";
+        }
+        const item = await (tx as any)[model].create({
+          data: { ...data, eventId: req.eventId, createdBy: req.user!.id },
+          ...(module === "tasks" ? { include: includes.tasks } : {}),
+        });
+        if (access === "department" && module === "volunteers") {
+          const departmentId = z.string().parse(req.body.departmentId);
+          if (!req.access!.departmentIds.includes(departmentId))
+            fail("Assigned department required", 403);
+          await tx.volunteerAssignment.create({
+            data: { volunteerId: item.id, departmentId, role: "Volunteer" },
           });
-          if (access === "department" && module === "volunteers") {
-            const departmentId = z.string().parse(req.body.departmentId);
-            if (!req.access!.departmentIds.includes(departmentId))
-              fail("Assigned department required", 403);
-            await tx.volunteerAssignment.create({
-              data: { volunteerId: item.id, departmentId, role: "Volunteer" },
-            });
-          }
-          if (["prizes", "inventory"].includes(module))
-            await syncPlanningBudget(tx, req.eventId!);
-          const domainEvents =
-            module === "tasks" ? extractTaskDomainEvents(null, item) : undefined;
-          await audit(tx, req, "created", module, item.id, undefined, {
-            ...item,
-            ...(domainEvents?.length ? { domainEvents } : {}),
+        }
+        if (["prizes", "inventory"].includes(module))
+          await syncPlanningBudget(tx, req.eventId!);
+        const domainEvents =
+          module === "tasks" ? extractTaskDomainEvents(null, item) : undefined;
+        const auditRow = await audit(tx, req, "created", module, item.id, undefined, {
+          ...item,
+          ...(domainEvents?.length ? { domainEvents } : {}),
+        });
+        if (module === "tasks" && domainEvents?.length) {
+          kickOutbox = true;
+          await enqueueOutboxEvent(tx, {
+            eventId: req.eventId!,
+            eventType: "task_domain_event",
+            sourceAuditLogId: auditRow.id,
+            payload: {
+              taskId: item.id,
+              actorUserId: req.user!.id,
+              domainEvents,
+              before: null,
+            },
           });
-          return module === "tasks"
-            ? (await enrichTasksForEvent(req, [item], tx))[0]
-            : item;
-        }),
-      );
+        }
+        return module === "tasks"
+          ? (await enrichTasksForEvent(req, [item], tx))[0]
+          : item;
+      });
+      if (kickOutbox) scheduleOutboxKick(req.eventId!);
+      res.status(201).json(created);
     }),
   );
   router.patch(
     "/" + module + "/:id",
     wrap(async (req, res) => {
       const version = z.number().int().parse(req.body.version);
-      res.json(
-        await serial(async (tx) => {
-          const before = await record(
-            req,
-            module,
-            String(req.params.id),
-            "edit",
-            tx,
+      let kickOutbox = false;
+      const updatedRecord = await serial(async (tx) => {
+        const before = await record(
+          req,
+          module,
+          String(req.params.id),
+          "edit",
+          tx,
+        );
+        const data: any = schema.partial().parse(req.body);
+        if (
+          module === "budget" &&
+          ((data.approvedPaise !== undefined &&
+            data.approvedPaise !== before.approvedPaise) ||
+            data.status === "Approved")
+        )
+          requireAccess(req, "budget", "approve");
+        if (
+          module === "tasks" &&
+          ["assigned", "own"].includes(
+            String(scope(req.access!, module, "edit")),
+          )
+        ) {
+          if (
+            Object.keys(data).some(
+              (k) => !["status", "nextAction", "blocker"].includes(k),
+            )
+          )
+            fail("You may only update task progress", 403);
+        }
+        if (
+          module === "departments" &&
+          scope(req.access!, module, "edit") === "department" &&
+          ("leadUserId" in data || "leadName" in data)
+        )
+          fail("Only administrators may change leads", 403);
+        if (
+          module === "budget" &&
+          before.derivedFrom &&
+          "projectedPaise" in data
+        )
+          fail(
+            "This amount is derived; edit the prize awards or inventory instead",
           );
-          const data: any = schema.partial().parse(req.body);
-          if (
-            module === "budget" &&
-            ((data.approvedPaise !== undefined &&
-              data.approvedPaise !== before.approvedPaise) ||
-              data.status === "Approved")
+        if (
+          module === "sponsors" &&
+          before.opportunities.length &&
+          ["requestedPaise", "committedPaise"].some(
+            (k) => k in data && data[k] !== before[k],
           )
-            requireAccess(req, "budget", "approve");
-          if (
-            module === "tasks" &&
-            ["assigned", "own"].includes(
-              String(scope(req.access!, module, "edit")),
-            )
-          ) {
-            if (
-              Object.keys(data).some(
-                (k) => !["status", "nextAction", "blocker"].includes(k),
-              )
-            )
-              fail("You may only update task progress", 403);
+        )
+          fail("Amounts are derived from opportunities");
+        if (
+          module === "sponsors" &&
+          data.contributionType === "In-kind" &&
+          before.payments.some((p: any) => p.amountPaise > 0)
+        )
+          fail("A sponsor with cash receipts cannot be changed to in-kind");
+        if (module === "expenses" && before.status !== "Draft")
+          fail("Submitted expenses cannot be overwritten");
+        await relations(req, module, data, tx);
+        if (
+          module === "approvals" &&
+          ("proposal" in data || "title" in data)
+        ) {
+          data.status = "Pending";
+          data.decisionDate = null;
+        }
+        if (module === "tasks") {
+          if ("priority" in data) {
+            data.priority = normalizeTaskPriority(data.priority);
           }
-          if (
-            module === "departments" &&
-            scope(req.access!, module, "edit") === "department" &&
-            ("leadUserId" in data || "leadName" in data)
-          )
-            fail("Only administrators may change leads", 403);
-          if (
-            module === "budget" &&
-            before.derivedFrom &&
-            "projectedPaise" in data
-          )
-            fail(
-              "This amount is derived; edit the prize awards or inventory instead",
-            );
-          if (
-            module === "sponsors" &&
-            before.opportunities.length &&
-            ["requestedPaise", "committedPaise"].some(
-              (k) => k in data && data[k] !== before[k],
-            )
-          )
-            fail("Amounts are derived from opportunities");
-          if (
-            module === "sponsors" &&
-            data.contributionType === "In-kind" &&
-            before.payments.some((p: any) => p.amountPaise > 0)
-          )
-            fail("A sponsor with cash receipts cannot be changed to in-kind");
-          if (module === "expenses" && before.status !== "Draft")
-            fail("Submitted expenses cannot be overwritten");
-          await relations(req, module, data, tx);
-          if (
-            module === "approvals" &&
-            ("proposal" in data || "title" in data)
-          ) {
-            data.status = "Pending";
-            data.decisionDate = null;
-          }
-          if (module === "tasks") {
-            if ("priority" in data) {
-              data.priority = normalizeTaskPriority(data.priority);
-            }
-            data.deadline = deadline(
-              { ...before, ...data },
-              await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
-            );
-            if (data.status)
-              data.completedAt =
-                data.status === "Completed" ? new Date() : null;
-          }
-          const updated = await tx[model].updateMany({
-            where: { id: before.id, version },
-            data: { ...data, version: { increment: 1 } },
+          data.deadline = deadline(
+            { ...before, ...data },
+            await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
+          );
+          if (data.status)
+            data.completedAt =
+              data.status === "Completed" ? new Date() : null;
+        }
+        const updated = await tx[model].updateMany({
+          where: { id: before.id, version },
+          data: { ...data, version: { increment: 1 } },
+        });
+        if (!updated.count)
+          fail("Record changed. Refresh and try again.", 409);
+        const after = await tx[model].findUnique({
+          where: { id: before.id },
+          ...(module === "tasks" ? { include: includes.tasks } : {}),
+        });
+        if (["prizes", "inventory"].includes(module))
+          await syncPlanningBudget(tx, req.eventId!);
+        if (module === "tasks") {
+          const beforeDepBlocked =
+            computeTaskBlocking(before).isDependencyBlocked;
+          const domainEvents = extractTaskDomainEvents(
+            { ...before, isDependencyBlocked: beforeDepBlocked },
+            { ...after, isDependencyBlocked: beforeDepBlocked },
+          );
+          const auditRow = await audit(tx, req, "updated", module, before.id, before, {
+            ...after,
+            ...(domainEvents.length ? { domainEvents } : {}),
           });
-          if (!updated.count)
-            fail("Record changed. Refresh and try again.", 409);
-          const after = await tx[model].findUnique({
-            where: { id: before.id },
-            ...(module === "tasks" ? { include: includes.tasks } : {}),
-          });
-          if (["prizes", "inventory"].includes(module))
-            await syncPlanningBudget(tx, req.eventId!);
-          if (module === "tasks") {
-            const beforeDepBlocked =
-              computeTaskBlocking(before).isDependencyBlocked;
-            const domainEvents = extractTaskDomainEvents(
-              { ...before, isDependencyBlocked: beforeDepBlocked },
-              { ...after, isDependencyBlocked: beforeDepBlocked },
-            );
-            await audit(tx, req, "updated", module, before.id, before, {
-              ...after,
-              ...(domainEvents.length ? { domainEvents } : {}),
+          if (domainEvents.length) {
+            kickOutbox = true;
+            await enqueueOutboxEvent(tx, {
+              eventId: req.eventId!,
+              eventType: "task_domain_event",
+              sourceAuditLogId: auditRow.id,
+              payload: {
+                taskId: after.id,
+                actorUserId: req.user!.id,
+                domainEvents,
+                before: {
+                  assignedUserId: before.assignedUserId,
+                  priority: before.priority,
+                  deadline: before.deadline,
+                  status: before.status,
+                },
+              },
             });
-            return (await enrichTasksForEvent(req, [after], tx))[0];
           }
-          await audit(tx, req, "updated", module, before.id, before, after);
-          return after;
-        }),
-      );
+          const wasOpen = !["Completed", "Cancelled"].includes(before.status);
+          const isNowDone = ["Completed", "Cancelled"].includes(after.status);
+          if (wasOpen && isNowDone) {
+            const dependents = await tx.taskDependency.findMany({
+              where: { dependsOnId: after.id },
+              include: { task: { include: includes.tasks } },
+            });
+            for (const depEdge of dependents) {
+              const depTask = depEdge.task;
+              if (
+                depTask &&
+                !depTask.archived &&
+                depTask.status !== "Blocked" &&
+                !computeTaskBlocking(depTask).isDependencyBlocked
+              ) {
+                kickOutbox = true;
+                await enqueueOutboxEvent(tx, {
+                  eventId: req.eventId!,
+                  eventType: "task_domain_event",
+                  sourceAuditLogId: auditRow.id,
+                  payload: {
+                    taskId: depTask.id,
+                    actorUserId: req.user!.id,
+                    domainEvents: ["task_unblocked"],
+                    before: {
+                      assignedUserId: depTask.assignedUserId,
+                      priority: depTask.priority,
+                      deadline: depTask.deadline,
+                      status: depTask.status,
+                    },
+                  },
+                });
+              }
+            }
+          }
+          return (await enrichTasksForEvent(req, [after], tx))[0];
+        }
+        await audit(tx, req, "updated", module, before.id, before, after);
+        return after;
+      });
+      if (kickOutbox) scheduleOutboxKick(req.eventId!);
+      res.json(updatedRecord);
     }),
   );
   router.delete(

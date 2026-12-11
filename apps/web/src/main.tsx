@@ -10,6 +10,8 @@ import { UserManagement } from "./features/Users";
 import { Imports } from "./features/Imports";
 import { ActivityLog } from "./features/ActivityLog";
 import { Login } from "./features/Login";
+import { NotificationBell, NotificationsPage } from "./features/Notifications";
+import { AnnouncementsPage } from "./features/Announcements";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -49,6 +51,7 @@ import {
   Bell,
   Command,
   AlertTriangle,
+  Megaphone,
 } from "lucide-react";
 import {
   scope,
@@ -70,6 +73,8 @@ const navigation: {
     items: [
       ["dashboard", "Overview", LayoutDashboard],
       ["my-tasks", "My Tasks", CheckSquare],
+      ["notifications", "Notifications", Bell],
+      ["announcements", "Announcements", Megaphone],
       ["actions", "Action Center", Zap],
     ],
   },
@@ -111,6 +116,8 @@ function App() {
   const [page, setPage] = useState(location.hash.slice(1) || "dashboard");
   const [mobile, setMobile] = useState(false);
   const [toast, setToast] = useState("");
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [focusedAnnouncementId, setFocusedAnnouncementId] = useState<string | null>(null);
   useEffect(() => {
     const listener = () => setPage(location.hash.slice(1) || "dashboard");
     window.addEventListener("hashchange", listener);
@@ -192,7 +199,7 @@ function App() {
   };
   const eventId = membership.eventId;
   const allowed = (key: string) =>
-    ["dashboard", "actions", "profile"].includes(key) ||
+    ["dashboard", "actions", "profile", "notifications"].includes(key) ||
     (key === "reports"
       ? canViewReports(access)
       : scope(
@@ -203,6 +210,18 @@ function App() {
   const notify = (text: string) => {
     setToast(text);
     void client.invalidateQueries({ queryKey: ["event"] });
+  };
+  const openEntity = (entityType: string, entityId: string) => {
+    if (entityType === "announcement") {
+      setFocusedAnnouncementId(entityId);
+      go("announcements");
+      return;
+    }
+    if (entityType === "task") {
+      setFocusedTaskId(entityId);
+      const taskScope = scope(access, "tasks", "view");
+      go(taskScope === "assigned" ? "my-tasks" : "tasks");
+    }
   };
   const title =
     navigation.flatMap((n) => n.items).find((i) => i[0] === page)?.[1] ||
@@ -290,13 +309,12 @@ function App() {
             <span className="internal-label">
               <span className="live-dot" /> INTERNAL ONLY
             </span>
-            <button
-              className="icon-button"
-              aria-label="Open action center"
-              onClick={() => go("actions")}
-            >
-              <Bell size={19} />
-            </button>
+            <NotificationBell
+              eventId={eventId}
+              onOpenNotifications={() => go("notifications")}
+              onOpenEntity={openEntity}
+              notify={notify}
+            />
             <button
               className="mini-avatar"
               aria-label="Profile"
@@ -351,7 +369,27 @@ function App() {
               user={me.data.user}
             />
           ) : page === "my-tasks" ? (
-            <MyTasks eventId={eventId} access={access} notify={notify} />
+            <MyTasks
+              eventId={eventId}
+              access={access}
+              notify={notify}
+              focusedTaskId={focusedTaskId}
+              onClearFocus={() => setFocusedTaskId(null)}
+            />
+          ) : page === "notifications" ? (
+            <NotificationsPage
+              eventId={eventId}
+              onOpenEntity={openEntity}
+              notify={notify}
+            />
+          ) : page === "announcements" ? (
+            <AnnouncementsPage
+              eventId={eventId}
+              access={access}
+              notify={notify}
+              focusedAnnouncementId={focusedAnnouncementId}
+              onClearFocus={() => setFocusedAnnouncementId(null)}
+            />
           ) : page === "settings" ? (
             <EventSettings
               eventId={eventId}
@@ -381,6 +419,8 @@ function App() {
               eventId={eventId}
               access={access}
               notify={notify}
+              focusedRecordId={page === "tasks" ? focusedTaskId : null}
+              onClearFocus={() => setFocusedTaskId(null)}
             />
           )}
           <footer>
@@ -402,6 +442,8 @@ function App() {
   );
 }
 const descriptions: Record<string, string> = {
+  notifications: "Task updates, deadline reminders, and organizer broadcasts in one inbox.",
+  announcements: "Verified updates published across the event or targeted departments.",
   actions: "The next steps that need your attention.",
   departments: "Clear ownership. Strong teams. No loose ends.",
   volunteers: "The people who make it all possible.",

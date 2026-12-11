@@ -26,6 +26,16 @@ import {
   validateInstitutionalEmail,
   profileUpdateSchema,
   computeProfileCompletion,
+  buildNotificationDeduplicationKey,
+  canManageAnnouncement,
+  canViewAnnouncement,
+  evaluateTaskReminderWindows,
+  notificationCategoryForType,
+  resolveAnnouncementRecipients,
+  resolveTaskNotificationIntents,
+  sanitizeAnnouncementAudience,
+  shouldDeliverNotification,
+  announcementSchema,
 } from "../packages/shared/domain";
 import { parseWorkbook } from "../scripts/import/parse";
 import {
@@ -1008,5 +1018,288 @@ describe("Task intelligence, deadlines, dependencies, and workload", () => {
       "status_changed",
       "task_completed",
     ]);
+  });
+
+  it("resolves U3 task notification recipients, skips actor and inactive users, and protects reassigned links", () => {
+    const members = [
+      {
+        userId: "admin1",
+        status: "Active",
+        access: { userId: "admin1", roles: ["Admin"], departmentIds: [] },
+      },
+      {
+        userId: "lead1",
+        status: "Active",
+        access: { userId: "lead1", roles: ["Department Lead"], departmentIds: ["dept1"] },
+      },
+      {
+        userId: "vol1",
+        status: "Active",
+        access: { userId: "vol1", roles: ["Volunteer"], departmentIds: ["dept1"] },
+      },
+      {
+        userId: "vol2",
+        status: "Active",
+        access: { userId: "vol2", roles: ["Volunteer"], departmentIds: ["dept1"] },
+      },
+      {
+        userId: "suspended",
+        status: "Disabled",
+        access: { userId: "suspended", roles: ["Volunteer"], departmentIds: ["dept1"] },
+      },
+    ];
+
+    const assignIntents = resolveTaskNotificationIntents({
+      domainEvents: ["task_assigned", "priority_changed"],
+      before: null,
+      after: {
+        id: "t1",
+        title: "Stage rig",
+        assignedUserId: "vol1",
+        departmentId: "dept1",
+        priority: "Critical",
+        deadline: "2027-02-25",
+        status: "Not started",
+      },
+      actorUserId: "admin1",
+      members,
+      departmentLeadUserId: "lead1",
+    });
+    expect(assignIntents.map((i) => `${i.recipientUserId}:${i.type}`)).toEqual([
+      "vol1:task_assigned",
+      "vol1:task_critical",
+      "lead1:task_critical",
+    ]);
+    expect(assignIntents.some((i) => i.recipientUserId === "admin1")).toBe(false);
+
+    // Reassignment marks former Volunteer recipient restricted and notifies new assignee
+    const reassignIntents = resolveTaskNotificationIntents({
+      domainEvents: ["task_reassigned"],
+      before: { assignedUserId: "vol1", priority: "Medium", status: "In progress" },
+      after: {
+        id: "t1",
+        title: "Secret sponsor deck",
+        assignedUserId: "vol2",
+        departmentId: "dept1",
+        priority: "Medium",
+        status: "In progress",
+      },
+      actorUserId: "admin1",
+      members,
+      departmentLeadUserId: "lead1",
+    });
+    const toVol2 = reassignIntents.find((i) => i.recipientUserId === "vol2");
+    const toVol1 = reassignIntents.find((i) => i.recipientUserId === "vol1");
+    expect(toVol2?.type).toBe("task_reassigned");
+    expect(toVol2?.metadata.restricted).not.toBe(true);
+    expect(toVol1?.type).toBe("task_reassigned");
+    expect(toVol1?.metadata.restricted).toBe(true);
+    expect(toVol1?.body).not.toContain("Secret sponsor deck");
+
+    // Unassigned / text-only ownerLabel tasks never notify or crash
+    const unassignedIntents = resolveTaskNotificationIntents({
+      domainEvents: ["status_changed"],
+      before: { assignedUserId: null, status: "Not started" },
+      after: {
+        id: "t2",
+        title: "Backdrop printing",
+        assignedUserId: null,
+        departmentId: "dept1",
+        priority: "Medium",
+        status: "In progress",
+      },
+      actorUserId: "admin1",
+      members,
+      departmentLeadUserId: "suspended",
+    });
+    expect(unassignedIntents).toEqual([]);
+  });
+
+  it("filters notification preferences while preserving urgent operational announcements and deduplication stability", () => {
+    expect(notificationCategoryForType("task_assigned")).toBe("taskAssignments");
+    expect(notificationCategoryForType("task_blocked")).toBe("taskUpdates");
+    expect(notificationCategoryForType("task_reminder_24h")).toBe("deadlineReminders");
+    expect(
+      notificationCategoryForType("announcement", { importance: "Urgent" }),
+    ).toBe("essential");
+
+    const mutedAll = {
+      taskAssignments: false,
+      taskUpdates: false,
+      deadlineReminders: false,
+      announcements: false,
+    };
+    expect(shouldDeliverNotification("task_assigned", {}, mutedAll)).toBe(false);
+    expect(
+      shouldDeliverNotification("announcement", { importance: "Normal" }, mutedAll),
+    ).toBe(false);
+    expect(
+      shouldDeliverNotification("announcement", { importance: "Urgent" }, mutedAll),
+    ).toBe(true);
+
+    const k1 = buildNotificationDeduplicationKey({
+      kind: "reminder",
+      eventId: "ev1",
+      recipientUserId: "u1",
+      type: "task_reminder_overdue",
+      sourceKey: "overdue:2027-02-24:Asia/Kolkata",
+    });
+    const k2 = buildNotificationDeduplicationKey({
+      kind: "reminder",
+      eventId: "ev1",
+      recipientUserId: "u1",
+      type: "task_reminder_overdue",
+      sourceKey: "overdue:2027-02-24:Asia/Kolkata",
+    });
+    expect(k1).toBe(k2);
+  });
+
+  it("evaluates deadline reminder windows with Event.timezone and excludes completed or archived tasks", () => {
+    // 2027-02-24T20:00:00Z is 2027-02-25T01:30:00 in Asia/Kolkata, but still 2027-02-24 in UTC
+    const now = new Date("2027-02-24T20:00:00Z");
+
+    const dueTodayIst = evaluateTaskReminderWindows(
+      {
+        id: "t1",
+        title: "Badge pickup",
+        status: "In progress",
+        priority: "Medium",
+        deadline: "2027-02-25",
+        assignedUserId: "u1",
+      },
+      { now, timeZone: "Asia/Kolkata" },
+    );
+    expect(dueTodayIst[0]?.type).toBe("task_reminder_due_today");
+
+    const due24hUtc = evaluateTaskReminderWindows(
+      {
+        id: "t1",
+        title: "Badge pickup",
+        status: "In progress",
+        priority: "Medium",
+        deadline: "2027-02-25",
+        assignedUserId: "u1",
+      },
+      { now, timeZone: "UTC" },
+    );
+    expect(due24hUtc[0]?.type).toBe("task_reminder_24h");
+    expect(dueTodayIst[0]?.windowKey).not.toBe(due24hUtc[0]?.windowKey);
+
+    const critOverdue = evaluateTaskReminderWindows(
+      {
+        id: "t2",
+        title: "Main generator",
+        status: "Blocked",
+        priority: "Critical",
+        deadline: "2027-02-23",
+        assignedUserId: "u1",
+      },
+      { now, timeZone: "Asia/Kolkata" },
+    );
+    expect(critOverdue[0]?.type).toBe("task_reminder_critical_overdue");
+
+    expect(
+      evaluateTaskReminderWindows(
+        {
+          id: "t3",
+          title: "Done early",
+          status: "Completed",
+          priority: "Critical",
+          deadline: "2027-02-20",
+          assignedUserId: "u1",
+        },
+        { now, timeZone: "Asia/Kolkata" },
+      ),
+    ).toEqual([]);
+
+    expect(
+      evaluateTaskReminderWindows(
+        {
+          id: "t4",
+          title: "Archived",
+          status: "Not started",
+          priority: "High",
+          deadline: "2027-02-20",
+          assignedUserId: "u1",
+          archived: true,
+        },
+        { now, timeZone: "Asia/Kolkata" },
+      ),
+    ).toEqual([]);
+  });
+
+  it("enforces announcement RBAC targeting and prevents leaking unowned departments", () => {
+    const admin = { userId: "a1", roles: ["Admin"], departmentIds: [] };
+    const lead = {
+      userId: "l1",
+      roles: ["Department Lead"],
+      departmentIds: ["d1"],
+    };
+    const vol = { userId: "v1", roles: ["Volunteer"], departmentIds: ["d1"] };
+    const otherVol = { userId: "v2", roles: ["Volunteer"], departmentIds: ["d2"] };
+
+    expect(() =>
+      announcementSchema.parse({
+        title: "Bad dept",
+        body: "Missing targets",
+        audienceType: "departments",
+        targetDepartmentIds: [],
+      }),
+    ).toThrow();
+
+    expect(
+      canManageAnnouncement(admin, "create", {
+        audienceType: "event",
+        targetDepartmentIds: [],
+      }),
+    ).toBe(true);
+    expect(
+      canManageAnnouncement(lead, "create", {
+        audienceType: "event",
+        targetDepartmentIds: [],
+      }),
+    ).toBe(false);
+    expect(
+      canManageAnnouncement(lead, "create", {
+        audienceType: "departments",
+        targetDepartmentIds: ["d1"],
+      }),
+    ).toBe(true);
+    expect(
+      canManageAnnouncement(lead, "create", {
+        audienceType: "departments",
+        targetDepartmentIds: ["d1", "d2"],
+      }),
+    ).toBe(false);
+    expect(
+      canManageAnnouncement(vol, "create", {
+        audienceType: "departments",
+        targetDepartmentIds: ["d1"],
+      }),
+    ).toBe(false);
+
+    const deptAnnouncement = {
+      id: "ann1",
+      status: "Published",
+      audienceType: "departments",
+      targetDepartmentIds: ["d1", "d2"],
+      authorUserId: "a1",
+    };
+    expect(canViewAnnouncement(vol, deptAnnouncement)).toBe(true);
+    expect(canViewAnnouncement(otherVol, deptAnnouncement)).toBe(true);
+    expect(sanitizeAnnouncementAudience(vol, deptAnnouncement).targetDepartmentIds).toEqual(["d1"]);
+
+    const draftAnnouncement = { ...deptAnnouncement, status: "Draft" };
+    expect(canViewAnnouncement(vol, draftAnnouncement)).toBe(false);
+    expect(canViewAnnouncement(lead, draftAnnouncement)).toBe(true);
+
+    const recipients = resolveAnnouncementRecipients(deptAnnouncement, [
+      { userId: "a1", status: "Active", access: admin },
+      { userId: "l1", status: "Active", access: lead },
+      { userId: "v1", status: "Active", access: vol },
+      { userId: "v3", status: "Active", access: { userId: "v3", roles: ["Volunteer"], departmentIds: ["d3"] } },
+      { userId: "v4", status: "Disabled", access: vol },
+    ]);
+    expect(recipients).toEqual(["l1", "v1"]);
   });
 });
