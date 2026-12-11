@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
 import { db } from "./db";
+import { parseSessionHours } from "./config";
 import type { Access } from "../../../packages/shared/domain";
 export const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
@@ -20,19 +21,18 @@ export const cookieOptions = {
 export async function createSession(res: Response, userId: string) {
   const raw = token(),
     csrfToken = token();
+  const sessionMs = parseSessionHours(process.env.SESSION_HOURS) * 3600000;
   await db.session.create({
     data: {
       tokenHash: hash(raw),
       userId,
       csrfToken,
-      expiresAt: new Date(
-        Date.now() + Number(process.env.SESSION_HOURS || 12) * 3600000,
-      ),
+      expiresAt: new Date(Date.now() + sessionMs),
     },
   });
   res.cookie("htw_session", raw, {
     ...cookieOptions,
-    maxAge: Number(process.env.SESSION_HOURS || 12) * 3600000,
+    maxAge: sessionMs,
   });
   return csrfToken;
 }

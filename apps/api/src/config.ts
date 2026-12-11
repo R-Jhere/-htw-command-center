@@ -1,0 +1,85 @@
+export type RuntimeEnv = Record<string, string | undefined>;
+
+export function parseSessionHours(raw?: string): number {
+  if (raw === undefined || raw.trim() === "") return 12;
+  const hours = Number(raw);
+  if (!Number.isFinite(hours) || hours <= 0 || hours > 168) {
+    throw new Error(
+      "SESSION_HOURS must be a finite number greater than 0 and at most 168",
+    );
+  }
+  return hours;
+}
+
+export function validateRuntimeConfig(env: RuntimeEnv): void {
+  const errors: string[] = [];
+
+  if (!env.DATABASE_URL?.trim()) {
+    errors.push("DATABASE_URL is required");
+  }
+
+  if (env.PORT !== undefined && env.PORT.trim() !== "") {
+    const port = Number(env.PORT);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errors.push("PORT must be an integer between 1 and 65535");
+    }
+  }
+
+  try {
+    parseSessionHours(env.SESSION_HOURS);
+  } catch (err) {
+    errors.push((err as Error).message);
+  }
+
+  const isProd = env.NODE_ENV === "production";
+
+  if (env.APP_ORIGIN?.trim()) {
+    try {
+      const parsed = new URL(env.APP_ORIGIN);
+      if (parsed.origin !== env.APP_ORIGIN) {
+        errors.push(
+          "APP_ORIGIN must be an exact origin (e.g. https://example.com) with no trailing slash or path",
+        );
+      }
+      if (isProd && parsed.protocol !== "https:") {
+        errors.push("APP_ORIGIN must use https:// when NODE_ENV=production");
+      }
+    } catch {
+      errors.push("APP_ORIGIN must be a valid URL");
+    }
+  } else if (isProd) {
+    errors.push("APP_ORIGIN is required when NODE_ENV=production");
+  }
+
+  if (isProd) {
+    if (!env.S3_BUCKET?.trim()) {
+      errors.push(
+        "S3_BUCKET must be configured when NODE_ENV=production (local filesystem storage is disabled in production)",
+      );
+    }
+    if (env.S3_ENDPOINT?.trim()) {
+      try {
+        const ep = new URL(env.S3_ENDPOINT);
+        if (!["https:", "http:"].includes(ep.protocol)) {
+          errors.push("S3_ENDPOINT must use https:// or http://");
+        }
+      } catch {
+        errors.push("S3_ENDPOINT must be a valid URL");
+      }
+    }
+    if (
+      env.S3_SERVER_SIDE_ENCRYPTION?.trim() &&
+      !["AES256", "aws:kms"].includes(env.S3_SERVER_SIDE_ENCRYPTION)
+    ) {
+      errors.push(
+        'S3_SERVER_SIDE_ENCRYPTION must be "AES256" or "aws:kms" when set',
+      );
+    }
+  }
+
+  if (errors.length) {
+    throw new Error(
+      `Invalid runtime configuration:\n- ${errors.join("\n- ")}`,
+    );
+  }
+}

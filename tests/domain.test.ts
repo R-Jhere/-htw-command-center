@@ -15,6 +15,7 @@ import {
   date,
 } from "../packages/shared/domain";
 import { parseWorkbook } from "../scripts/import/parse";
+import { validateRuntimeConfig, parseSessionHours } from "../apps/api/src/config";
 import { existsSync, readFileSync } from "node:fs";
 describe("Planning calculations", () => {
   it("reconciles the documented budget and contingency in minor units", () => {
@@ -467,5 +468,40 @@ describe("Reports export RBAC & nullable dates", () => {
     });
     expect(parsedSponsor.followUp).toBeNull();
     expect(() => date.parse(null)).toThrow();
+  });
+});
+describe("Runtime security configuration validation", () => {
+  it("fails safely when required development or production configuration is missing or malformed", () => {
+    expect(() => validateRuntimeConfig({})).toThrow(/DATABASE_URL/);
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        SESSION_HOURS: "0",
+      }),
+    ).toThrow(/SESSION_HOURS/);
+    expect(parseSessionHours("24")).toBe(24);
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        NODE_ENV: "production",
+        APP_ORIGIN: "http://command.example.org/",
+      }),
+    ).toThrow(/APP_ORIGIN must not|trailing slash|https:\/\//);
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        NODE_ENV: "production",
+        APP_ORIGIN: "https://command.example.org",
+      }),
+    ).toThrow(/S3_BUCKET/);
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        NODE_ENV: "production",
+        APP_ORIGIN: "https://command.example.org",
+        S3_BUCKET: "htw-private-docs",
+        SESSION_HOURS: "12",
+      }),
+    ).not.toThrow();
   });
 });

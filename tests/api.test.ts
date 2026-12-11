@@ -1220,6 +1220,17 @@ describe.skipIf(!enabled)(
         .set("X-CSRF-Token", volunteerCsrf)
         .send({});
       expect((await volunteer.get("/api/v1/auth/me")).status).toBe(401);
+      const savedOrigin = process.env.APP_ORIGIN;
+      try {
+        delete process.env.APP_ORIGIN;
+        const missingOrigin = await admin
+          .post(base() + "/tasks")
+          .set("X-CSRF-Token", adminCsrf)
+          .send({ title: "Should block" });
+        expect(missingOrigin.status).toBe(403);
+      } finally {
+        process.env.APP_ORIGIN = savedOrigin;
+      }
     });
   },
 );

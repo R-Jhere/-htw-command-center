@@ -54,7 +54,7 @@ app.use((req: AuthRequest, res, next) => {
   res.set("Cache-Control", "no-store");
   if (
     !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
-    req.headers.origin !== process.env.APP_ORIGIN
+    (!process.env.APP_ORIGIN || req.headers.origin !== process.env.APP_ORIGIN)
   )
     return res.status(403).json({ error: "Request origin denied" });
   next();
