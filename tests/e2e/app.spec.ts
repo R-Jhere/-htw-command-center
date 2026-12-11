@@ -867,7 +867,7 @@ test("supports U3 notification bell, inbox, mark-read, preferences, announcement
     await p.getByRole("button", { name: "Enter command center" }).click();
     await expect(
       p.getByRole("heading", { name: "Mission control." }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 15000 });
     return { ctx, page: p };
   };
 

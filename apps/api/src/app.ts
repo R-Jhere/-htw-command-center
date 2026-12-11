@@ -77,6 +77,10 @@ import {
   scheduleOutboxKick,
 } from "./notifications";
 export const app = express();
+let isShuttingDown = false;
+export function markServerShuttingDown() {
+  isShuttingDown = true;
+}
 app.disable("x-powered-by");
 if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
 app.use(helmet());
@@ -438,8 +442,21 @@ const handleAvatarRead = async (res: Response, targetUserId: string) => {
 app.get(
   "/api/v1/health",
   wrap(async (_req, res) => {
+    if (isShuttingDown) {
+      return res.status(503).json({ status: "shutting_down" });
+    }
     await db.$queryRaw`SELECT 1`;
     res.json({ status: "ok" });
+  }),
+);
+app.get(
+  "/api/v1/ready",
+  wrap(async (_req, res) => {
+    if (isShuttingDown) {
+      return res.status(503).json({ status: "shutting_down" });
+    }
+    await db.$queryRaw`SELECT 1`;
+    res.json({ status: "ready" });
   }),
 );
 app.post(
@@ -2384,6 +2401,7 @@ router.get(
   wrap(async (req, res) => {
     const doc = await record(req, "documents", String(req.params.id));
     const contents = await readDocument(doc.storageKey);
+    res.set("X-Content-Type-Options", "nosniff");
     res.type(doc.mimeType).attachment(doc.name).send(contents);
   }),
 );
@@ -3146,9 +3164,15 @@ app.use("/api", (req, res) =>
   res.status(404).json({ error: "Endpoint not found" }),
 );
 if (process.env.NODE_ENV === "production") {
-  app.use(express.static(path.resolve("dist/web"), { index: "index.html" }));
+  const distWeb = path.resolve("dist/web");
+  app.use(
+    express.static(distWeb, {
+      index: "index.html",
+      dotfiles: "ignore",
+    }),
+  );
   app.get("*", (_req, res) =>
-    res.sendFile(path.resolve("dist/web/index.html")),
+    res.sendFile(path.join(distWeb, "index.html")),
   );
 }
 app.use((err: any, req: AuthRequest, res: Response, _next: NextFunction) => {

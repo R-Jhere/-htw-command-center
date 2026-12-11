@@ -12,9 +12,10 @@ Deploy HTW Command Center as a cohesive Node.js backend + compiled static fronte
    - Terminates HTTPS (`https://your-domain.example`) and forwards HTTP requests to the Node process (`127.0.0.1:3001` or container port).
    - Preserves standard forwarding headers and runs as **one** trusted proxy hop (`TRUST_PROXY=true`).
 2. **Application Server (`NODE_ENV=production`)**:
-   - Built via `npm run build` (`tsc --noEmit && vite build`) and started with `npm start`.
-   - Serves API endpoints under `/api/v1/*` and compiled SPA assets from `dist/web/`.
-   - Validates environment configuration at startup (`apps/api/src/config.ts`) before accepting traffic.
+   - Built via `npm run build` (`tsc --noEmit && vite build && vite build --config vite.server.config.ts`) producing `dist/web/` and `dist/server/` (`server.mjs`, `worker.mjs`, `recover-admin.mjs`, `admin.mjs`, `workbook.mjs`).
+   - Started via `npm start` (`node dist/server/server.mjs`), with zero runtime dependency on devDependencies (`tsx`, `vite`, `typescript`).
+   - Serves API endpoints under `/api/v1/*`, `/api/v1/health`, `/api/v1/ready`, and compiled SPA assets from `dist/web/` (with source maps disabled and dotfiles ignored).
+   - Validates environment configuration and built frontend assets at startup before accepting traffic.
 3. **Managed PostgreSQL 16**:
    - Private network/VPC access only, SSL enabled, automated daily snapshots + Point-In-Time Recovery (PITR) where available.
 4. **Private Object Storage (S3-compatible: AWS S3, Cloudflare R2, Backblaze B2, MinIO)**:
@@ -171,12 +172,17 @@ Task and announcement notifications are persisted transactionally in `Notificati
 npm run notifications:run
 ```
 
-### Recommended Staging / Production Schedule
+### Recommended Staging / Production VM Deployment (Docker Compose)
 
-Run `npm run notifications:run` every **15 minutes** using an OS scheduler (`systemd` timer or `cron`) or platform scheduled job (`CronJob` / managed worker) with `DATABASE_URL` and `.env` loaded:
+The repository includes a production container setup (`Dockerfile`, `.dockerignore`, `compose.yaml`, `deploy/Caddyfile`, `deploy/env.production.example`, and `deploy/backup-postgres.sh`):
+- Copy `deploy/env.production.example` to `.env` (`chmod 600 .env`) and fill all `CHANGE_ME` values.
+- `caddy` exposes ports `80` and `443` with automatic HTTPS and proxies same-origin requests to `app:3001` (`TRUST_PROXY=true`).
+- `postgres` (`postgres:16-alpine`) runs strictly on the private `internal` bridge network with no published host port and persistent volume `htw_pgdata`.
+- `app` and `worker` run as non-root `node` on read-only root filesystems (`dist/server/server.mjs` and `dist/server/worker.mjs` every 15 minutes).
+- Schedule `deploy/backup-postgres.sh` via cron/systemd timer for verified custom-format dumps and optional off-VM `aws s3 cp --sse AES256` uploads.
 
-- **Cron example (every 15 minutes)**:
-  ```cron
-  */15 * * * * cd /opt/htw-command-center && /usr/bin/env bash -lc 'set -a && source .env && set +a && npm run notifications:run >> /var/log/htw-notifications.log 2>&1'
-  ```
-- **Systemd timer / Kubernetes CronJob**: invoke the same `npx tsx scripts/notifications/worker.ts` entrypoint with `concurrencyPolicy: Forbid`. Because outbox claiming uses PostgreSQL `FOR UPDATE SKIP LOCKED` and reminders enforce `Notification.deduplicationKey` uniqueness, overlapping runs will not create duplicate notifications.
+### Standalone Cron / Systemd Alternative
+
+```cron
+*/15 * * * * cd /opt/htw-command-center && /usr/bin/env bash -lc 'set -a && source .env && set +a && npm run notifications:run:prod >> /var/log/htw-notifications.log 2>&1'
+```

@@ -2,7 +2,8 @@ import { beforeAll, afterAll, describe, it, expect } from "vitest";
 import request from "supertest";
 import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { createSyntheticWorkbook } from "./e2e/synthetic-workbook";
 import path from "node:path";
 import { app } from "../apps/api/src/app";
 import { db } from "../apps/api/src/db";
@@ -571,10 +572,7 @@ describe.skipIf(!enabled)(
       expect(acceptRevoked.status).toBe(400);
     });
     it("enforces import preview, duplicate detection, confirmation, rollback conflict blocking, and safe rollback", async () => {
-      if (!existsSync("docs/source-workbook.json")) return;
-      const baseSnapshot = JSON.parse(
-        readFileSync("docs/source-workbook.json", "utf8"),
-      );
+      const baseSnapshot = createSyntheticWorkbook();
       const makeSnapshot = () => {
         const clone = structuredClone(baseSnapshot);
         clone.sheets.Departments.values[3][2] = `Integration import ${randomUUID()}`;
@@ -2885,6 +2883,22 @@ describe.skipIf(!enabled)(
         }
       }
       expect(hitSpray429).toBe(true);
+    });
+
+    it("exposes health and readiness endpoints with security headers and 404 JSON handling", async () => {
+      const health = await request(app).get("/api/v1/health");
+      expect(health.status).toBe(200);
+      expect(health.body).toEqual({ status: "ok" });
+      expect(health.headers["x-content-type-options"]).toBe("nosniff");
+      expect(health.headers["cache-control"]).toBe("no-store");
+
+      const ready = await request(app).get("/api/v1/ready");
+      expect(ready.status).toBe(200);
+      expect(ready.body).toEqual({ status: "ready" });
+
+      const missing = await admin.get("/api/v1/does-not-exist");
+      expect(missing.status).toBe(404);
+      expect(missing.body).toEqual({ error: "Endpoint not found" });
     });
   },
 );

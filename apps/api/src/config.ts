@@ -63,6 +63,20 @@ export function validateRuntimeConfig(env: RuntimeEnv): void {
   ) {
     errors.push('REQUIRE_INSTITUTIONAL_INVITES must be "true" or "false" when set');
   }
+  if (
+    env.TRUST_PROXY !== undefined &&
+    env.TRUST_PROXY.trim() !== "" &&
+    !["true", "false"].includes(env.TRUST_PROXY.trim())
+  ) {
+    errors.push('TRUST_PROXY must be "true" or "false" when set');
+  }
+  if (
+    env.S3_FORCE_PATH_STYLE !== undefined &&
+    env.S3_FORCE_PATH_STYLE.trim() !== "" &&
+    !["true", "false"].includes(env.S3_FORCE_PATH_STYLE.trim())
+  ) {
+    errors.push('S3_FORCE_PATH_STYLE must be "true" or "false" when set');
+  }
 
   const mailProvider = env.MAIL_PROVIDER?.trim().toLowerCase();
   if (

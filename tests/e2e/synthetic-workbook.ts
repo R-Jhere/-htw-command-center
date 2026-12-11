@@ -83,7 +83,7 @@ export function createSyntheticWorkbook(): Snapshot {
     `Synthetic proposal description ${idx + 1}`,
     "",
     "Event Organizer",
-    "Pending",
+    idx === 0 ? "Updated" : "Pending",
     "",
   ]);
 

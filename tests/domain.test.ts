@@ -38,6 +38,7 @@ import {
   announcementSchema,
 } from "../packages/shared/domain";
 import { parseWorkbook } from "../scripts/import/parse";
+import { createSyntheticWorkbook } from "./e2e/synthetic-workbook";
 import {
   validateRuntimeConfig,
   parseSessionHours,
@@ -57,7 +58,6 @@ import {
   sendMail,
   setMailTransportForTests,
 } from "../apps/api/src/mail";
-import { existsSync, readFileSync } from "node:fs";
 describe("Planning calculations", () => {
   it("reconciles the documented budget and contingency in minor units", () => {
     expect(
@@ -213,48 +213,51 @@ describe("Permission policy", () => {
     expect(scope({ ...base, roles: ["Admin"] }, "users", "manage")).toBe(false);
   });
 });
-describe.skipIf(!existsSync("docs/source-workbook.json"))(
-  "Private workbook reconciliation",
-  () => {
-    const read = () =>
-      JSON.parse(readFileSync("docs/source-workbook.json", "utf8"));
-    it("preserves real records, source status and blanks", () => {
-      const result = parseWorkbook(read());
-      expect(result.errors).toEqual([]);
-      expect(result.reconciliation).toMatchObject({
-        departments: 10,
-        tasks: 16,
-        approvals: 14,
-        volunteers: 0,
-        sponsors: 0,
-        budgetPaise: 39506500,
-        goodiesPaise: 8415000,
-      });
-      expect(
-        result.records.filter(
-          (r) => r.module === "tasks" && r.data.status === "In progress",
-        ),
-      ).toHaveLength(1);
-      expect(
-        result.records.find(
-          (r) =>
-            r.module === "approvals" && r.data.title === "Documentation lead",
-        )?.data.status,
-      ).toBe("Updated");
-      expect(
-        result.records.find((r) => r.module === "tasks")?.data.priority,
-      ).toBeNull();
+describe("Synthetic workbook reconciliation", () => {
+  const read = () => createSyntheticWorkbook();
+  it("preserves records, source status mapping, and budget/goodies totals", () => {
+    const result = parseWorkbook(read());
+    expect(result.errors).toEqual([]);
+    expect(result.reconciliation).toMatchObject({
+      departments: 10,
+      tasks: 16,
+      approvals: 14,
+      volunteers: 0,
+      sponsors: 0,
+      budgetPaise: 39506500,
+      goodiesPaise: 8415000,
     });
-    it("flags duplicates and does not silently discard populated identities", () => {
-      const data = read();
-      data.sheets.Departments.values.push(data.sheets.Departments.values[3]);
-      data.sheets.Volunteers.values[3][0] = "Test fixture person";
-      const result = parseWorkbook(data);
-      expect(result.errors.some((e) => e.includes("Duplicate"))).toBe(true);
-      expect(result.errors.some((e) => e.includes("identity"))).toBe(true);
-    });
-  },
-);
+    expect(
+      result.records.filter(
+        (r) => r.module === "tasks" && r.data.status === "In progress",
+      ),
+    ).toHaveLength(1);
+    expect(
+      result.records.find(
+        (r) =>
+          r.module === "approvals" &&
+          r.data.title === "Synthetic Approval 1",
+      )?.data.status,
+    ).toBe("Updated");
+    expect(
+      result.records.find((r) => r.module === "tasks")?.data.priority,
+    ).toBe("Medium");
+  });
+  it("flags duplicates and does not silently discard populated identities", () => {
+    const data = read();
+    data.sheets.Departments.values.push(data.sheets.Departments.values[3]);
+    data.sheets.Volunteers.values[3] = [
+      "Test fixture person",
+      "person@example.invalid",
+      "",
+      "Coordinator",
+      "Active",
+    ];
+    const result = parseWorkbook(data);
+    expect(result.errors.some((e) => e.includes("Duplicate"))).toBe(true);
+    expect(result.errors.some((e) => e.includes("identity"))).toBe(true);
+  });
+});
 describe("Financial & sponsorship analytics calculations", () => {
   const baseEvent = {
     finalistTeams: 50,
@@ -554,6 +557,18 @@ describe("Runtime security configuration validation", () => {
       "gehu.ac.in",
       "bhimtal.gehu.ac.in",
     ]);
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        TRUST_PROXY: "yes",
+      }),
+    ).toThrow(/TRUST_PROXY/);
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        S3_FORCE_PATH_STYLE: "1",
+      }),
+    ).toThrow(/S3_FORCE_PATH_STYLE/);
   });
 });
 
