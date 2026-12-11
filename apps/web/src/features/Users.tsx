@@ -204,7 +204,12 @@ function MemberModal({
   customRoles: any[];
   departments: any[];
   close: () => void;
-  onInviteLink: (url: string) => void;
+  onInviteLink: (info: {
+    url?: string;
+    deliveryStatus?: string;
+    deliveryError?: string | null;
+    email?: string;
+  }) => void;
   notify: (s: string) => void;
 }) {
   const [name, setName] = useState<string>(editing?.user.name || "");
@@ -253,8 +258,20 @@ function MemberModal({
           customRoleIds: selectedCustomRoles,
           departmentIds: selectedDepartments,
         });
-        onInviteLink(result.url);
-        notify("Invitation created");
+        await qc.invalidateQueries({
+          queryKey: ["event", eventId, "invitations"],
+        });
+        onInviteLink({
+          url: result.url,
+          deliveryStatus: result.deliveryStatus,
+          deliveryError: result.deliveryError,
+          email,
+        });
+        notify(
+          result.deliveryStatus === "sent"
+            ? "Invitation email sent"
+            : "Invitation created",
+        );
       }
       close();
     } catch (err) {
@@ -287,10 +304,19 @@ function MemberModal({
             type="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
+            placeholder={
+              editing ? undefined : "organizer@gehu.ac.in"
+            }
             required
             readOnly={!!editing}
           />
         </label>
+        {!editing && (
+          <span className="field-help muted">
+            Official @gehu.ac.in addresses are automatically marked verified when
+            activated via delivered email.
+          </span>
+        )}
         <fieldset>
           <legend>Built-in roles</legend>
           <div className="checkbox-grid">
@@ -404,7 +430,15 @@ function MemberModal({
                       kind: "recovery",
                     },
                   );
-                  onInviteLink(result.url);
+                  onInviteLink({
+                    url: result.url,
+                    deliveryStatus: result.deliveryStatus,
+                    deliveryError: result.deliveryError,
+                    email: editing.user.email,
+                  });
+                  await qc.invalidateQueries({
+                    queryKey: ["event", eventId, "invitations"],
+                  });
                   notify("Recovery link created");
                   close();
                 } catch (err) {
@@ -548,9 +582,18 @@ export function UserManagement({
 
   const [editing, setEditing] = useState<any>(undefined);
   const [roleEditor, setRoleEditor] = useState<any>(undefined);
-  const [link, setLink] = useState("");
+  const [linkInfo, setLinkInfo] = useState<{
+    url?: string;
+    deliveryStatus?: string;
+    deliveryError?: string | null;
+    email?: string;
+  } | null>(null);
+  const [invFilter, setInvFilter] = useState<
+    "All" | "Pending" | "Accepted" | "Expired" | "Revoked"
+  >("All");
   const [actionError, setActionError] = useState("");
   const [revokingId, setRevokingId] = useState("");
+  const [resendingId, setResendingId] = useState("");
 
   const customRoles = rolesQuery.data?.items || [];
   const customRoleMap = new Map<string, string>(
@@ -573,8 +616,8 @@ export function UserManagement({
     <>
       <div className="notice">
         <KeyRound size={18} />
-        Invitation links expire after 48 hours and work once. Share them
-        privately. Email delivery is not configured.
+        Invitation links expire after 48 hours and work once. Official institutional
+        emails verify mailbox ownership upon activation.
       </div>
       <div className="tabs">
         <button
@@ -778,18 +821,46 @@ export function UserManagement({
         </section>
       )}
 
-      {tab === "invitations" && (
+      {tab === "invitations" && (() => {
+        const allInvitations = invitationsQuery.data?.items || [];
+        const filteredInvitations =
+          invFilter === "All"
+            ? allInvitations
+            : allInvitations.filter((inv: any) => inv.status === invFilter);
+        return (
         <section className="panel">
           <PanelTitle
             title="Invitations & recovery links"
-            subtitle="Activation tokens are shown only at creation and cannot be viewed again. Pending links can be revoked."
+            subtitle="Track pending, accepted, expired, and revoked invitations, delivery status, resend, and revocation."
           />
+          <div className="status-filter-row">
+            {(["All", "Pending", "Accepted", "Expired", "Revoked"] as const).map(
+              (f) => (
+                <button
+                  key={f}
+                  type="button"
+                  className={invFilter === f ? "selected" : ""}
+                  onClick={() => setInvFilter(f)}
+                >
+                  {f} (
+                  {f === "All"
+                    ? allInvitations.length
+                    : allInvitations.filter((i: any) => i.status === f).length}
+                  )
+                </button>
+              ),
+            )}
+          </div>
           <ErrorBox error={invitationsQuery.error} />
           {invitationsQuery.isLoading ? (
             <div className="skeleton">Loading invitations…</div>
-          ) : !invitationsQuery.data?.items?.length ? (
+          ) : !filteredInvitations.length ? (
             <Empty
-              title="No invitations yet"
+              title={
+                allInvitations.length
+                  ? `No ${invFilter.toLowerCase()} invitations`
+                  : "No invitations yet"
+              }
               detail="Invite teammates from the Members tab to issue a one-time activation link."
             />
           ) : (
@@ -802,21 +873,17 @@ export function UserManagement({
                     <th>Type</th>
                     <th>Roles</th>
                     <th>Status</th>
+                    <th>Delivery</th>
                     <th>Expires</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {invitationsQuery.data.items.map((inv: any) => {
-                    const isAccepted = !!inv.acceptedAt;
-                    const isExpired =
-                      !isAccepted && new Date(inv.expiresAt) <= new Date();
-                    const isPending = !isAccepted && !isExpired;
-                    const statusLabel = isAccepted
-                      ? "Confirmed"
-                      : isExpired
-                        ? "Expired / Revoked"
-                        : "Pending";
+                  {filteredInvitations.map((inv: any) => {
+                    const statusLabel = inv.status || "Pending";
+                    const isPending = statusLabel === "Pending";
+                    const canResend =
+                      statusLabel === "Pending" || statusLabel === "Expired";
                     return (
                       <tr key={inv.id}>
                         <td className="primary-cell">{inv.name}</td>
@@ -832,9 +899,35 @@ export function UserManagement({
                           </div>
                         </td>
                         <td>
-                          <Badge>
-                            {isAccepted ? "Accepted" : statusLabel}
-                          </Badge>
+                          <Badge>{statusLabel}</Badge>
+                        </td>
+                        <td>
+                          <div className="delivery-meta">
+                            <span
+                              className={
+                                "badge " +
+                                (inv.deliveryStatus === "sent"
+                                  ? "green"
+                                  : inv.deliveryStatus === "failed"
+                                    ? "pink"
+                                    : inv.deliveryStatus === "captured"
+                                      ? "yellow"
+                                      : "neutral")
+                              }
+                            >
+                              {inv.deliveryStatus || "pending"}
+                            </span>
+                            {inv.sentCount > 0 && (
+                              <small className="muted">
+                                {inv.sentCount}× sent
+                              </small>
+                            )}
+                            {inv.lastDeliveryError && (
+                              <small className="muted">
+                                {inv.lastDeliveryError}
+                              </small>
+                            )}
+                          </div>
                         </td>
                         <td>
                           {new Date(inv.expiresAt).toLocaleString("en-IN", {
@@ -842,40 +935,84 @@ export function UserManagement({
                           })}
                         </td>
                         <td>
-                          {isPending ? (
-                            <button
-                              className="danger"
-                              disabled={revokingId === inv.id}
-                              onClick={async () => {
-                                if (
-                                  !confirm(
-                                    `Revoke the pending ${inv.kind} link for ${inv.email}?`,
-                                  )
-                                )
-                                  return;
-                                setActionError("");
-                                setRevokingId(inv.id);
-                                try {
-                                  await api(
-                                    `/events/${eventId}/invitations/${inv.id}/revoke`,
-                                    "POST",
-                                    {},
-                                  );
-                                  notify("Invitation revoked");
-                                } catch (err) {
-                                  setActionError((err as Error).message);
-                                } finally {
-                                  setRevokingId("");
+                          <div className="badge-group">
+                            {canResend && (
+                              <button
+                                disabled={
+                                  resendingId === inv.id || revokingId === inv.id
                                 }
-                              }}
-                            >
-                              {revokingId === inv.id
-                                ? "Revoking…"
-                                : "Revoke"}
-                            </button>
-                          ) : (
-                            <span className="muted">—</span>
-                          )}
+                                onClick={async () => {
+                                  setActionError("");
+                                  setResendingId(inv.id);
+                                  try {
+                                    const res = await api(
+                                      `/events/${eventId}/invitations/${inv.id}/resend`,
+                                      "POST",
+                                      {},
+                                    );
+                                    await qc.invalidateQueries({
+                                      queryKey: ["event", eventId, "invitations"],
+                                    });
+                                    setLinkInfo({
+                                      url: res.url,
+                                      deliveryStatus: res.deliveryStatus,
+                                      deliveryError: res.deliveryError,
+                                      email: inv.email,
+                                    });
+                                    notify("Invitation resent");
+                                  } catch (err) {
+                                    setActionError((err as Error).message);
+                                  } finally {
+                                    setResendingId("");
+                                  }
+                                }}
+                              >
+                                {resendingId === inv.id
+                                  ? "Resending…"
+                                  : "Resend"}
+                              </button>
+                            )}
+                            {isPending && (
+                              <button
+                                className="danger"
+                                disabled={
+                                  revokingId === inv.id || resendingId === inv.id
+                                }
+                                onClick={async () => {
+                                  if (
+                                    !confirm(
+                                      `Revoke the pending ${inv.kind} link for ${inv.email}?`,
+                                    )
+                                  )
+                                    return;
+                                  setActionError("");
+                                  setRevokingId(inv.id);
+                                  try {
+                                    await api(
+                                      `/events/${eventId}/invitations/${inv.id}/revoke`,
+                                      "POST",
+                                      {},
+                                    );
+                                    await qc.invalidateQueries({
+                                      queryKey: ["event", eventId, "invitations"],
+                                    });
+                                    notify("Invitation revoked");
+                                  } catch (err) {
+                                    setActionError((err as Error).message);
+                                  } finally {
+                                    setRevokingId("");
+                                  }
+                                }}
+                              >
+                                {revokingId === inv.id
+                                  ? "Revoking…"
+                                  : "Revoke"}
+                              </button>
+                            )}
+                            {!canResend && !isPending && (
+                              <span className="muted">—</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -885,7 +1022,8 @@ export function UserManagement({
             </div>
           )}
         </section>
-      )}
+        );
+      })()}
 
       {editing !== undefined && (
         <MemberModal
@@ -895,7 +1033,7 @@ export function UserManagement({
           customRoles={customRoles}
           departments={departments}
           close={() => setEditing(undefined)}
-          onInviteLink={setLink}
+          onInviteLink={setLinkInfo}
           notify={notify}
         />
       )}
@@ -910,32 +1048,53 @@ export function UserManagement({
         />
       )}
 
-      {link && (
-        <Modal title="Share this link privately" close={() => setLink("")}>
+      {linkInfo && (
+        <Modal
+          title={
+            linkInfo.url
+              ? "Share this link privately"
+              : "Invitation email dispatched"
+          }
+          close={() => setLinkInfo(null)}
+        >
           <div className="notice">
             <ShieldCheck size={18} />
-            This one-time link allows the recipient to choose their password. It
-            expires in 48 hours and will not be shown again.
+            <span>
+              Delivery status:{" "}
+              <strong>{linkInfo.deliveryStatus || "pending"}</strong>
+              {linkInfo.email ? ` for ${linkInfo.email}` : ""}. This link expires
+              in 48 hours and works once.
+            </span>
           </div>
-          <textarea
-            aria-label="Activation link"
-            readOnly
-            value={link}
-            rows={4}
-          />
-          <button
-            className="primary"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(link);
-                notify("Link copied");
-              } catch {
-                notify("Select the link and copy it manually");
-              }
-            }}
-          >
-            Copy link
-          </button>
+          <ErrorBox error={linkInfo.deliveryError} />
+          {linkInfo.url ? (
+            <>
+              <textarea
+                aria-label="Activation link"
+                readOnly
+                value={linkInfo.url}
+                rows={4}
+              />
+              <button
+                className="primary"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(linkInfo.url!);
+                    notify("Link copied");
+                  } catch {
+                    notify("Select the link and copy it manually");
+                  }
+                }}
+              >
+                Copy link
+              </button>
+            </>
+          ) : (
+            <p className="muted">
+              The one-time activation link was sent only to the recipient&apos;s
+              inbox. Use Resend in the Invitations tab if needed.
+            </p>
+          )}
         </Modal>
       )}
     </>

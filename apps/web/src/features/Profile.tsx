@@ -67,6 +67,9 @@ export function Profile({
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [removingAvatar, setRemovingAvatar] = useState(false);
+  const [sendingVerification, setSendingVerification] = useState(false);
+  const [verificationNotice, setVerificationNotice] = useState("");
+  const [verificationSentOnce, setVerificationSentOnce] = useState(false);
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -75,6 +78,7 @@ export function Profile({
     setName(user.name || "");
     setPhone(user.phone || "");
     setInstitutionalEmail(user.institutionalEmail || "");
+    setVerificationNotice("");
   }, [user.id, user.name, user.phone, user.institutionalEmail]);
 
   const permittedDomains: string[] = user.permittedInstitutionalDomains || [
@@ -169,6 +173,27 @@ export function Profile({
   const institutionalVerified = Boolean(
     user.institutionalEmail && user.institutionalEmailVerifiedAt,
   );
+  const normalizedInputInstitutional = institutionalEmail.trim().toLowerCase();
+  const institutionalDirty =
+    normalizedInputInstitutional !== (user.institutionalEmail || "");
+
+  const sendVerificationEmail = async () => {
+    setError("");
+    setVerificationNotice("");
+    setSendingVerification(true);
+    try {
+      await api("/profile/institutional-email/send-verification", "POST", {});
+      setVerificationSentOnce(true);
+      setVerificationNotice(
+        `Verification link sent to ${user.institutionalEmail}. Check your inbox (expires in 30 minutes).`,
+      );
+      notify?.("Verification email dispatched");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSendingVerification(false);
+    }
+  };
 
   return (
     <div className="profile-layout">
@@ -313,10 +338,10 @@ export function Profile({
                 placeholder="+91 98765 43210"
                 maxLength={25}
               />
-              <span className="field-help muted">
-                Shared only with authorized coordinators per privacy policy.
-              </span>
             </label>
+            <span className="field-help muted">
+              Shared only with authorized coordinators per privacy policy.
+            </span>
 
             <label>
               Institutional email
@@ -328,11 +353,11 @@ export function Profile({
                 placeholder={`student.240111260@${permittedDomains[0]}`}
                 maxLength={254}
               />
-              <span className="field-help muted">
-                Normalized automatically. Ownership verification rolls out in U1-B;
-                changing your address clears prior verification.
-              </span>
             </label>
+            <span className="field-help muted">
+              Normalized automatically. Request a verification link below once
+              saved; changing your address resets verification.
+            </span>
 
             <div className="institutional-status-card">
               <div className="institutional-status-head">
@@ -356,15 +381,41 @@ export function Profile({
                   . Editing this address resets verification.
                 </p>
               ) : user.institutionalEmail ? (
-                <p className="muted">
-                  Recorded as <strong>{user.institutionalEmail}</strong>. Domain
-                  membership alone is not proof of ownership; verification tokens
-                  arrive in U1-B.
-                </p>
+                <>
+                  <p className="muted">
+                    Recorded as <strong>{user.institutionalEmail}</strong>. Confirm
+                    mailbox ownership using a single-use verification email.
+                  </p>
+                  {institutionalDirty ? (
+                    <p className="muted field-help">
+                      Save your profile changes first before sending a verification email.
+                    </p>
+                  ) : (
+                    <div className="verify-actions">
+                      <button
+                        type="button"
+                        onClick={sendVerificationEmail}
+                        disabled={sendingVerification}
+                      >
+                        {sendingVerification
+                          ? "Sending…"
+                          : verificationSentOnce
+                            ? "Resend verification email"
+                            : "Send verification email"}
+                      </button>
+                    </div>
+                  )}
+                  {verificationNotice && (
+                    <div className="notice" role="status">
+                      <CheckCircle2 size={16} />
+                      <span>{verificationNotice}</span>
+                    </div>
+                  )}
+                </>
               ) : (
                 <p className="muted">
-                  Optional during U1-A. Add your @{permittedDomains[0]} email when
-                  ready.
+                  Optional for existing accounts. Add your @{permittedDomains[0]}{" "}
+                  email when ready to verify ownership.
                 </p>
               )}
             </div>

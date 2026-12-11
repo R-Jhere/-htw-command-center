@@ -18,7 +18,11 @@ export default defineConfig({
     {
       command: "npm run dev:api",
       url: "http://127.0.0.1:3002/api/v1/health",
-      env: { PORT: "3002", APP_ORIGIN: "http://localhost:5174" },
+      env: {
+        PORT: "3002",
+        APP_ORIGIN: "http://localhost:5174",
+        MAIL_CAPTURE_PATH: ".data-test/mail-capture.jsonl",
+      },
       reuseExistingServer: false,
     },
     {

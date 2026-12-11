@@ -56,6 +56,62 @@ export function validateRuntimeConfig(env: RuntimeEnv): void {
 
   const isProd = env.NODE_ENV === "production";
 
+  if (
+    env.REQUIRE_INSTITUTIONAL_INVITES !== undefined &&
+    env.REQUIRE_INSTITUTIONAL_INVITES.trim() !== "" &&
+    !["true", "false"].includes(env.REQUIRE_INSTITUTIONAL_INVITES.trim())
+  ) {
+    errors.push('REQUIRE_INSTITUTIONAL_INVITES must be "true" or "false" when set');
+  }
+
+  const mailProvider = env.MAIL_PROVIDER?.trim().toLowerCase();
+  if (
+    mailProvider &&
+    !["capture", "smtp", "resend", "disabled"].includes(mailProvider)
+  ) {
+    errors.push(
+      'MAIL_PROVIDER must be one of "capture", "smtp", "resend", or "disabled"',
+    );
+  }
+  if (isProd && mailProvider === "capture") {
+    errors.push("MAIL_PROVIDER=capture is only permitted outside production");
+  }
+  if (env.MAIL_FROM?.trim()) {
+    const rawFrom = env.MAIL_FROM.trim();
+    const angleMatch = rawFrom.match(/<([^<>]+)>$/);
+    const addr = angleMatch ? angleMatch[1].trim() : rawFrom;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) {
+      errors.push(
+        "MAIL_FROM must be an email address or 'Name <email@domain>' format",
+      );
+    }
+  }
+  if (mailProvider === "smtp") {
+    if (!env.SMTP_HOST?.trim()) {
+      errors.push("SMTP_HOST is required when MAIL_PROVIDER=smtp");
+    }
+    if (!env.MAIL_FROM?.trim()) {
+      errors.push("MAIL_FROM is required when MAIL_PROVIDER=smtp");
+    }
+    if (env.SMTP_PORT !== undefined && env.SMTP_PORT.trim() !== "") {
+      const smtpPort = Number(env.SMTP_PORT);
+      if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+        errors.push("SMTP_PORT must be an integer between 1 and 65535");
+      }
+    }
+    if (env.SMTP_USER?.trim() && !env.SMTP_PASS) {
+      errors.push("SMTP_PASS is required when SMTP_USER is set");
+    }
+  }
+  if (mailProvider === "resend") {
+    if (!env.MAIL_API_KEY?.trim()) {
+      errors.push("MAIL_API_KEY is required when MAIL_PROVIDER=resend");
+    }
+    if (!env.MAIL_FROM?.trim()) {
+      errors.push("MAIL_FROM is required when MAIL_PROVIDER=resend");
+    }
+  }
+
   if (env.APP_ORIGIN?.trim()) {
     try {
       const parsed = new URL(env.APP_ORIGIN);

@@ -28,6 +28,14 @@ import {
   AVATAR_MAX_BYTES,
   inspectAvatarBuffer,
 } from "../apps/api/src/avatar";
+import {
+  buildInvitationEmail,
+  buildVerificationEmail,
+  clearCapturedMail,
+  getCapturedMail,
+  sendMail,
+  setMailTransportForTests,
+} from "../apps/api/src/mail";
 import { existsSync, readFileSync } from "node:fs";
 describe("Planning calculations", () => {
   it("reconciles the documented budget and contingency in minor units", () => {
@@ -653,5 +661,102 @@ describe("Organizer profile & institutional email validation", () => {
     expect(() =>
       inspectAvatarBuffer(Buffer.alloc(AVATAR_MAX_BYTES + 1), "image/png"),
     ).toThrow(/2 MB/);
+  });
+});
+
+describe("Transactional mail configuration & templates", () => {
+  it("validates mail provider and staged institutional invite configuration", () => {
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        MAIL_PROVIDER: "invalid-driver",
+      }),
+    ).toThrow(/MAIL_PROVIDER/);
+
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        NODE_ENV: "production",
+        APP_ORIGIN: "https://command.example.org",
+        S3_BUCKET: "htw-private-docs",
+        MAIL_PROVIDER: "capture",
+      }),
+    ).toThrow(/outside production/);
+
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        MAIL_PROVIDER: "smtp",
+        SMTP_PORT: "99999",
+      }),
+    ).toThrow(/SMTP_HOST/);
+
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        MAIL_PROVIDER: "resend",
+      }),
+    ).toThrow(/MAIL_API_KEY/);
+
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        NODE_ENV: "production",
+        APP_ORIGIN: "https://command.example.org",
+        S3_BUCKET: "htw-private-docs",
+        MAIL_PROVIDER: "smtp",
+        MAIL_FROM: "HTW Ops <ops@gehu.ac.in>",
+        SMTP_HOST: "smtp.example.org",
+        SMTP_PORT: "587",
+        SMTP_USER: "apikey",
+        SMTP_PASS: "secret",
+        REQUIRE_INSTITUTIONAL_INVITES: "true",
+      }),
+    ).not.toThrow();
+  });
+
+  it("renders escaped HTML and plain-text templates, captures locally, and redacts failed delivery errors", async () => {
+    const inviteTpl = buildInvitationEmail({
+      recipientName: '<script>alert(1)</script>',
+      eventName: "HTW & Friends",
+      rolesLabel: "Volunteer",
+      activationUrl: "https://htw.example/?invite=secret123",
+      expiresInHours: 48,
+    });
+    expect(inviteTpl.html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(inviteTpl.html).not.toContain("<script>");
+    expect(inviteTpl.text).toContain("https://htw.example/?invite=secret123");
+
+    const verifyTpl = buildVerificationEmail({
+      recipientName: "Aarav",
+      institutionalEmail: "aarav@gehu.ac.in",
+      verificationUrl: "https://htw.example/?verifyEmail=tok999",
+      expiresInMinutes: 30,
+    });
+    expect(verifyTpl.text).toContain("30 minutes");
+
+    clearCapturedMail();
+    const res = await sendMail({
+      to: "aarav@gehu.ac.in",
+      ...verifyTpl,
+    });
+    expect(res.status).toBe("captured");
+    expect(getCapturedMail()).toHaveLength(1);
+
+    try {
+      setMailTransportForTests(async () => {
+        throw new Error("Failed sending https://htw.example/?verifyEmail=tok999");
+      });
+      const failed = await sendMail({
+        to: "aarav@gehu.ac.in",
+        ...verifyTpl,
+      });
+      expect(failed.status).toBe("failed");
+      expect(failed.error).not.toContain("tok999");
+      expect(failed.error).toContain("verifyEmail=[REDACTED]");
+    } finally {
+      setMailTransportForTests(null);
+      clearCapturedMail();
+    }
   });
 });

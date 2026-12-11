@@ -34,11 +34,44 @@ import {
 } from "lucide-react";
 import { api, qc, money, shortDate, today } from "../lib/api";
 import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
-export function Login({ onDone }: { onDone: () => void }) {
-  const invite = new URLSearchParams(location.search).get("invite");
+export function Login({
+  onDone,
+  isAuthenticated = false,
+}: {
+  onDone: () => void;
+  isAuthenticated?: boolean;
+}) {
+  const params = new URLSearchParams(location.search);
+  const invite = params.get("invite");
+  const verifyEmail = params.get("verifyEmail");
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [done, setDone] = useState(false);
+    [done, setDone] = useState(false),
+    [doneMessage, setDoneMessage] = useState(""),
+    [previewLoading, setPreviewLoading] = useState(Boolean(invite)),
+    [previewError, setPreviewError] = useState(""),
+    [invitePreview, setInvitePreview] = useState<any>(null);
+
+  useEffect(() => {
+    if (!invite) return;
+    let active = true;
+    setPreviewLoading(true);
+    setPreviewError("");
+    api(`/invitations/preview?token=${encodeURIComponent(invite)}`)
+      .then((res) => {
+        if (active) setInvitePreview(res);
+      })
+      .catch((err) => {
+        if (active) setPreviewError((err as Error).message);
+      })
+      .finally(() => {
+        if (active) setPreviewLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [invite]);
+
   return (
     <div className="login-shell">
       <section className="login-art">
@@ -83,19 +116,76 @@ export function Login({ onDone }: { onDone: () => void }) {
             <Command />
           </span>
           <div className="eyebrow">LET’S GET TO WORK</div>
-          <h2>{invite ? "Activate your account" : "Welcome back."}</h2>
+          <h2>
+            {verifyEmail
+              ? "Verify institutional email"
+              : invite
+                ? "Activate your account"
+                : "Welcome back."}
+          </h2>
           <p>
-            {invite
-              ? "Choose a secure password to accept your invitation."
-              : "Sign in to keep the mission moving."}
+            {verifyEmail
+              ? "Confirm ownership of your institutional email address for your organizer profile."
+              : invite
+                ? "Choose a secure password to accept your invitation."
+                : "Sign in to keep the mission moving."}
           </p>
           {done ? (
             <>
-              <div className="notice">
-                Your password is set. You can now sign in.
+              <div className="notice" role="status">
+                {doneMessage || "Your password is set. You can now sign in."}
               </div>
               <a className="button primary" href="/">
-                Continue to sign in
+                {isAuthenticated ? "Return to workspace" : "Continue to sign in"}
+              </a>
+            </>
+          ) : verifyEmail ? (
+            <div>
+              <ErrorBox error={error} />
+              <button
+                type="button"
+                className="primary full"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError("");
+                  try {
+                    const res = await api("/auth/verify-institutional-email", "POST", {
+                      token: verifyEmail,
+                    });
+                    await qc.invalidateQueries({ queryKey: ["me"] });
+                    setDoneMessage(
+                      res.message ||
+                        "Institutional email verified. Return to view your updated profile.",
+                    );
+                    setDone(true);
+                  } catch (e) {
+                    setError((e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                {busy ? "Verifying…" : "Confirm institutional email"}
+                <ChevronRight size={18} />
+              </button>
+              <div className="detail-actions" style={{ marginTop: 12 }}>
+                <a className="button" href="/">
+                  Back to sign in
+                </a>
+              </div>
+            </div>
+          ) : invite && previewLoading ? (
+            <div className="skeleton">Checking invitation link…</div>
+          ) : invite && previewError ? (
+            <>
+              <ErrorBox error={previewError} />
+              <div className="notice">
+                This invitation cannot be activated. Contact your organizer lead
+                for a fresh invitation link.
+              </div>
+              <a className="button primary full" href="/">
+                Back to sign in
               </a>
             </>
           ) : (
@@ -111,6 +201,7 @@ export function Login({ onDone }: { onDone: () => void }) {
                       token: invite,
                       password: f.get("password"),
                     });
+                    setDoneMessage("Your password is set. You can now sign in.");
                     setDone(true);
                   } else {
                     await api("/auth/login", "POST", {
@@ -126,6 +217,23 @@ export function Login({ onDone }: { onDone: () => void }) {
                 }
               }}
             >
+              {invite && invitePreview && (
+                <div className="invite-preview-box">
+                  <strong>{invitePreview.name}</strong>
+                  <span className="muted">
+                    {invitePreview.maskedEmail} ·{" "}
+                    {invitePreview.kind === "recovery"
+                      ? "Password recovery"
+                      : "New organizer invitation"}
+                  </span>
+                  {invitePreview.institutionalVerifiedOnAccept && (
+                    <span className="muted">
+                      Accepting via this email link verifies your institutional
+                      address automatically.
+                    </span>
+                  )}
+                </div>
+              )}
               {!invite && (
                 <label>
                   Email address

@@ -6,6 +6,12 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { app } from "../apps/api/src/app";
 import { db } from "../apps/api/src/db";
+import { hash as sha256Hex } from "../apps/api/src/auth";
+import {
+  clearCapturedMail,
+  getCapturedMail,
+  setMailTransportForTests,
+} from "../apps/api/src/mail";
 const enabled = process.env.RUN_INTEGRATION === "1";
 describe.skipIf(!enabled)(
   "API integration on an isolated test database",
@@ -1290,6 +1296,8 @@ describe.skipIf(!enabled)(
       expect(meRes.body.memberships[0].departments[0].id).toBe(departmentId);
 
       // Update profile with mixed-case institutional email + optional phone.
+      const instOne = `student.a.${organizer.id.slice(0, 6)}@gehu.ac.in`;
+      const instTwo = `student.b.${organizer.id.slice(0, 6)}@gehu.ac.in`;
       const updateRes = await orgAgent
         .patch("/api/v1/profile")
         .set("Origin", origin)
@@ -1297,14 +1305,12 @@ describe.skipIf(!enabled)(
         .send({
           name: "Profile Organizer Updated",
           phone: "+91 98765 43210",
-          institutionalEmail: " Student.240111260@GEHU.AC.IN ",
+          institutionalEmail: ` ${instOne.toUpperCase()} `,
         });
       expect(updateRes.status).toBe(200);
       expect(updateRes.body.user.name).toBe("Profile Organizer Updated");
       expect(updateRes.body.user.email).toBe(organizerEmail);
-      expect(updateRes.body.user.institutionalEmail).toBe(
-        "student.240111260@gehu.ac.in",
-      );
+      expect(updateRes.body.user.institutionalEmail).toBe(instOne);
       expect(updateRes.body.user.institutionalEmailVerifiedAt).toBeNull();
       expect(updateRes.body.user.profileCompletion.percent).toBe(50);
 
@@ -1326,7 +1332,7 @@ describe.skipIf(!enabled)(
         .set("X-CSRF-Token", mateCsrf)
         .send({
           name: "Campus Colleague",
-          institutionalEmail: "STUDENT.240111260@gehu.ac.in",
+          institutionalEmail: instOne.toUpperCase(),
         });
       expect(dupRes.status).toBe(409);
 
@@ -1361,7 +1367,7 @@ describe.skipIf(!enabled)(
         .send({
           name: "Profile Name Only",
           phone: "+91 98765 43210",
-          institutionalEmail: "student.240111260@gehu.ac.in",
+          institutionalEmail: instOne,
         });
       expect(keepVerified.status).toBe(200);
       expect(keepVerified.body.user.institutionalEmailVerifiedAt).toBe(
@@ -1373,7 +1379,7 @@ describe.skipIf(!enabled)(
         .set("X-CSRF-Token", orgCsrf)
         .send({
           name: "Profile Name Only",
-          institutionalEmail: `student.${organizer.id.slice(0, 6)}@gehu.ac.in`,
+          institutionalEmail: instTwo,
         });
       expect(resetVerified.status).toBe(200);
       expect(resetVerified.body.user.institutionalEmailVerifiedAt).toBeNull();
@@ -1552,6 +1558,410 @@ describe.skipIf(!enabled)(
         .set("Origin", origin)
         .set("X-CSRF-Token", adminCsrf);
       expect(adminDeleteMember.status).toBe(200);
+    });
+
+    it("enforces institutional invitation onboarding, resend rotation, duplicate/expired/revoked rejection, and delivery fallback semantics", async () => {
+      clearCapturedMail();
+      const instEmail = `invitee.${randomUUID().slice(0, 8)}@gehu.ac.in`;
+
+      // Unauthorized users cannot issue or resend invitations.
+      expect(
+        (
+          await lead
+            .post(base() + "/invitations")
+            .set("Origin", origin)
+            .set("X-CSRF-Token", leadCsrf)
+            .send({
+              email: instEmail,
+              name: "Nope",
+              roles: ["Volunteer"],
+              departmentIds: [departmentId],
+            })
+        ).status,
+      ).toBe(403);
+
+      // Enforcing REQUIRE_INSTITUTIONAL_INVITES=true blocks non-institutional invite emails cleanly.
+      const prevEnforce = process.env.REQUIRE_INSTITUTIONAL_INVITES;
+      try {
+        process.env.REQUIRE_INSTITUTIONAL_INVITES = "true";
+        const nonInst = await admin
+          .post(base() + "/invitations")
+          .set("Origin", origin)
+          .set("X-CSRF-Token", adminCsrf)
+          .send({
+            email: "external@gmail.com",
+            name: "External Guest",
+            roles: ["Viewer"],
+            departmentIds: [],
+          });
+        expect(nonInst.status).toBe(400);
+      } finally {
+        if (prevEnforce === undefined) delete process.env.REQUIRE_INSTITUTIONAL_INVITES;
+        else process.env.REQUIRE_INSTITUTIONAL_INVITES = prevEnforce;
+      }
+
+      // Issue valid institutional email invitation.
+      const invRes = await admin
+        .post(base() + "/invitations")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          email: instEmail.toUpperCase(),
+          name: "Campus Volunteer",
+          roles: ["Volunteer"],
+          departmentIds: [departmentId],
+        });
+      expect(invRes.status).toBe(201);
+      expect(invRes.body.deliveryStatus).toBe("captured");
+      const firstToken = new URL(invRes.body.url).searchParams.get("invite")!;
+
+      // Token is stored hashed in PostgreSQL, never plaintext.
+      const invRow = await db.invitation.findFirstOrThrow({
+        where: { eventId, email: instEmail },
+      });
+      expect(invRow.tokenHash).toBe(sha256Hex(firstToken));
+      expect(invRow.tokenHash).not.toBe(firstToken);
+
+      // Duplicate active pending invitation is blocked with 409.
+      const dupInv = await admin
+        .post(base() + "/invitations")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          email: instEmail,
+          name: "Duplicate",
+          roles: ["Volunteer"],
+          departmentIds: [departmentId],
+        });
+      expect(dupInv.status).toBe(409);
+
+      // Preview returns masked metadata (and does not expose email on invalid/malformed tokens).
+      const badPreview = await request(app).get(
+        "/api/v1/invitations/preview?token=short",
+      );
+      expect(badPreview.status).toBe(400);
+      const unknownPreview = await request(app).get(
+        `/api/v1/invitations/preview?token=${"b".repeat(64)}`,
+      );
+      expect(unknownPreview.status).toBe(404);
+      expect(JSON.stringify(unknownPreview.body)).not.toContain(instEmail);
+
+      // Resending rotates token so old link stops working immediately.
+      const resendRes = await admin
+        .post(base() + `/invitations/${invRow.id}/resend`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({});
+      expect(resendRes.status).toBe(200);
+      const rotatedToken = new URL(resendRes.body.url).searchParams.get(
+        "invite",
+      )!;
+      expect(rotatedToken).not.toBe(firstToken);
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/invitations/accept")
+            .set("Origin", origin)
+            .send({ token: firstToken, password })
+        ).status,
+      ).toBe(400);
+
+      const previewOk = await request(app).get(
+        `/api/v1/invitations/preview?token=${rotatedToken}`,
+      );
+      expect(previewOk.status).toBe(200);
+      expect(previewOk.body.institutionalVerifiedOnAccept).toBe(true);
+      expect(previewOk.body.maskedEmail).toContain("***@gehu.ac.in");
+
+      // Concurrent double redemption allows only one winner.
+      const [acceptA, acceptB] = await Promise.all([
+        request(app)
+          .post("/api/v1/invitations/accept")
+          .set("Origin", origin)
+          .send({ token: rotatedToken, password }),
+        request(app)
+          .post("/api/v1/invitations/accept")
+          .set("Origin", origin)
+          .send({ token: rotatedToken, password }),
+      ]);
+      const statuses = [acceptA.status, acceptB.status].sort();
+      expect(statuses[0]).toBe(200);
+      expect([400, 409]).toContain(statuses[1]);
+
+      // Invited organizer now has verified institutionalEmail & scoped Volunteer access only.
+      const newOrgAgent = request.agent(app);
+      const loginOk = await newOrgAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: instEmail, password });
+      expect(loginOk.status).toBe(200);
+      expect(loginOk.body.user.institutionalEmail).toBe(instEmail);
+      expect(loginOk.body.user.institutionalEmailVerifiedAt).toBeTruthy();
+      expect((await newOrgAgent.get(base() + "/budget")).status).toBe(403);
+      expect((await newOrgAgent.get(base() + `/tasks/${taskId}`)).status).toBe(
+        404,
+      );
+
+      // Accepted invitation cannot be resent or revoked.
+      expect(
+        (
+          await admin
+            .post(base() + `/invitations/${invRow.id}/resend`)
+            .set("Origin", origin)
+            .set("X-CSRF-Token", adminCsrf)
+            .send({})
+        ).status,
+      ).toBe(409);
+
+      // Manual / skipped delivery does NOT falsely mark institutional email verified on accept.
+      const prevMail = process.env.MAIL_PROVIDER;
+      let manualUrl = "";
+      const manualEmail = `manual.${randomUUID().slice(0, 8)}@gehu.ac.in`;
+      try {
+        process.env.MAIL_PROVIDER = "disabled";
+        const manInv = await admin
+          .post(base() + "/invitations")
+          .set("Origin", origin)
+          .set("X-CSRF-Token", adminCsrf)
+          .send({
+            email: manualEmail,
+            name: "Manual Fallback",
+            roles: ["Viewer"],
+            departmentIds: [],
+          });
+        expect(manInv.status).toBe(201);
+        expect(manInv.body.deliveryStatus).toBe("skipped");
+        manualUrl = manInv.body.url;
+      } finally {
+        if (prevMail === undefined) delete process.env.MAIL_PROVIDER;
+        else process.env.MAIL_PROVIDER = prevMail;
+      }
+      const manualToken = new URL(manualUrl).searchParams.get("invite")!;
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/invitations/accept")
+            .set("Origin", origin)
+            .send({ token: manualToken, password })
+        ).status,
+      ).toBe(200);
+      const manualUser = await db.user.findUniqueOrThrow({
+        where: { email: manualEmail },
+      });
+      expect(manualUser.institutionalEmail).toBe(manualEmail);
+      expect(manualUser.institutionalEmailVerifiedAt).toBeNull();
+
+      // Expired and revoked invitations fail preview & accept cleanly, and mail failures allow resend.
+      const expEmail = `expired.${randomUUID().slice(0, 8)}@gehu.ac.in`;
+      try {
+        setMailTransportForTests(async () => ({
+          status: "failed",
+          provider: "smtp",
+          error: "SMTP timeout",
+        }));
+        const failedInv = await admin
+          .post(base() + "/invitations")
+          .set("Origin", origin)
+          .set("X-CSRF-Token", adminCsrf)
+          .send({
+            email: expEmail,
+            name: "Retryable Invite",
+            roles: ["Viewer"],
+            departmentIds: [],
+          });
+        expect(failedInv.status).toBe(201);
+        expect(failedInv.body.deliveryStatus).toBe("failed");
+      } finally {
+        setMailTransportForTests(null);
+      }
+      const expRow = await db.invitation.findFirstOrThrow({
+        where: { eventId, email: expEmail },
+      });
+      await db.invitation.update({
+        where: { id: expRow.id },
+        data: { expiresAt: new Date(Date.now() - 60_000) },
+      });
+      const resendExpired = await admin
+        .post(base() + `/invitations/${expRow.id}/resend`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({});
+      expect(resendExpired.status).toBe(200);
+      expect(resendExpired.body.deliveryStatus).toBe("captured");
+
+      expect(
+        (
+          await admin
+            .post(base() + `/invitations/${expRow.id}/revoke`)
+            .set("Origin", origin)
+            .set("X-CSRF-Token", adminCsrf)
+            .send({})
+        ).status,
+      ).toBe(200);
+      const revokedToken = new URL(resendExpired.body.url).searchParams.get(
+        "invite",
+      )!;
+      expect(
+        (
+          await request(app).get(
+            `/api/v1/invitations/preview?token=${revokedToken}`,
+          )
+        ).status,
+      ).toBe(410);
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/invitations/accept")
+            .set("Origin", origin)
+            .send({ token: revokedToken, password })
+        ).status,
+      ).toBe(400);
+
+      // List endpoint filters by Pending/Accepted/Expired/Revoked cleanly.
+      const revokedList = await admin.get(
+        base() + "/invitations?status=revoked",
+      );
+      expect(revokedList.status).toBe(200);
+      expect(
+        revokedList.body.items.some((i: any) => i.id === expRow.id && i.status === "Revoked"),
+      ).toBe(true);
+      clearCapturedMail();
+    });
+
+    it("supports institutional email verification tokens with resend cooldown, email-change invalidation, delivery failure handling, and concurrency safety", async () => {
+      clearCapturedMail();
+      const loginEmail = `verif-${randomUUID().slice(0, 8)}@example.invalid`;
+      const instA = `student.${randomUUID().slice(0, 8)}@gehu.ac.in`;
+      const instB = `student.${randomUUID().slice(0, 8)}@gehu.ac.in`;
+      const pwHash = await bcrypt.hash(password, 4);
+      const user = await db.user.create({
+        data: {
+          name: "Verify Me",
+          email: loginEmail,
+          institutionalEmail: instA,
+          passwordHash: pwHash,
+          memberships: {
+            create: { eventId, roles: ["Viewer"], departmentIds: [] },
+          },
+        },
+      });
+      const agent = request.agent(app);
+      const loginRes = await agent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: loginEmail, password });
+      const csrf = loginRes.body.csrfToken;
+
+      // Failure during mail send revokes the dead token and returns 503 safely.
+      try {
+        setMailTransportForTests(async () => ({
+          status: "failed",
+          provider: "smtp",
+          error: "SMTP unreachable",
+        }));
+        const failSend = await agent
+          .post("/api/v1/profile/institutional-email/send-verification")
+          .set("Origin", origin)
+          .set("X-CSRF-Token", csrf)
+          .send({});
+        expect(failSend.status).toBe(503);
+      } finally {
+        setMailTransportForTests(null);
+      }
+
+      // Reset cooldown timestamp in test DB to retry cleanly.
+      await db.emailVerificationToken.updateMany({
+        where: { userId: user.id },
+        data: { createdAt: new Date(Date.now() - 120_000) },
+      });
+
+      const sendOk = await agent
+        .post("/api/v1/profile/institutional-email/send-verification")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", csrf)
+        .send({});
+      expect(sendOk.status).toBe(200);
+      expect(sendOk.body.token).toBeUndefined();
+
+      // Immediate resend hits per-user cooldown 429.
+      const sendFast = await agent
+        .post("/api/v1/profile/institutional-email/send-verification")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", csrf)
+        .send({});
+      expect(sendFast.status).toBe(429);
+
+      const mails1 = getCapturedMail().filter((m) => m.to === instA);
+      expect(mails1.length).toBeGreaterThanOrEqual(1);
+      const tokenMatch1 = mails1[mails1.length - 1].text.match(
+        /verifyEmail=([0-9a-f]{64})/,
+      );
+      expect(tokenMatch1).toBeTruthy();
+      const rawToken1 = tokenMatch1![1];
+
+      // Changing institutional email invalidates the previous verification token cleanly.
+      const changeRes = await agent
+        .patch("/api/v1/profile")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", csrf)
+        .send({ name: "Verify Me", institutionalEmail: instB });
+      expect(changeRes.status).toBe(200);
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/auth/verify-institutional-email")
+            .set("Origin", origin)
+            .send({ token: rawToken1 })
+        ).status,
+      ).toBe(400);
+
+      // Clear cooldown, send verification for instB, and verify concurrent double redemption is atomic.
+      await db.emailVerificationToken.updateMany({
+        where: { userId: user.id },
+        data: { createdAt: new Date(Date.now() - 120_000) },
+      });
+      const sendB = await agent
+        .post("/api/v1/profile/institutional-email/send-verification")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", csrf)
+        .send({});
+      expect(sendB.status).toBe(200);
+      const mailsB = getCapturedMail().filter((m) => m.to === instB);
+      const rawTokenB = mailsB[mailsB.length - 1].text.match(
+        /verifyEmail=([0-9a-f]{64})/,
+      )![1];
+
+      const [v1, v2] = await Promise.all([
+        request(app)
+          .post("/api/v1/auth/verify-institutional-email")
+          .set("Origin", origin)
+          .send({ token: rawTokenB }),
+        request(app)
+          .post("/api/v1/auth/verify-institutional-email")
+          .set("Origin", origin)
+          .send({ token: rawTokenB }),
+      ]);
+      const vStatuses = [v1.status, v2.status].sort();
+      expect(vStatuses[0]).toBe(200);
+      expect([400, 409]).toContain(vStatuses[1]);
+
+      // Replay fails cleanly and user profile now shows Verified.
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/auth/verify-institutional-email")
+            .set("Origin", origin)
+            .send({ token: rawTokenB })
+        ).status,
+      ).toBe(400);
+      const profileAfter = await agent.get("/api/v1/profile");
+      expect(profileAfter.status).toBe(200);
+      expect(profileAfter.body.user.institutionalEmail).toBe(instB);
+      expect(profileAfter.body.user.institutionalEmailVerifiedAt).toBeTruthy();
+
+      // Existing non-institutional Admin regression: admin can still log in cleanly without institutional email.
+      expect((await admin.get("/api/v1/auth/me")).status).toBe(200);
+      clearCapturedMail();
     });
 
     it("supports shared campus-NAT logins while rate-limiting single-account brute force, distributed spraying, and invalid invitations", async () => {

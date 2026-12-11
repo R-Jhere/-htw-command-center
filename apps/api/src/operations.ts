@@ -11,6 +11,7 @@ import {
 } from "../../../packages/shared/domain";
 import { syncSponsor, allRecords } from "./services";
 import { hash, token } from "./auth";
+import { dispatchInvitationDelivery } from "./mail";
 import { parseWorkbook } from "../../../scripts/import/parse";
 import {
   previewImport,
@@ -128,23 +129,54 @@ export function registerOperations(router: Router, c: any) {
     "/invitations",
     wrap(async (req: any, res: any) => {
       requireAccess(req, "users", "view");
+      const statusFilter = z
+        .enum(["all", "pending", "accepted", "expired", "revoked"])
+        .default("all")
+        .parse(req.query.status);
+      const rawItems = await db.invitation.findMany({
+        where: { eventId: req.eventId },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          roles: true,
+          customRoleIds: true,
+          departmentIds: true,
+          kind: true,
+          createdAt: true,
+          expiresAt: true,
+          acceptedAt: true,
+          revokedAt: true,
+          deliveryStatus: true,
+          lastSentAt: true,
+          sentCount: true,
+          lastDeliveryError: true,
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      const now = Date.now();
+      const mapped = rawItems.map((inv: any) => {
+        const isRevoked =
+          Boolean(inv.revokedAt) ||
+          (!inv.acceptedAt && new Date(inv.expiresAt).getTime() <= 86400000);
+        const status = inv.acceptedAt
+          ? "Accepted"
+          : isRevoked
+            ? "Revoked"
+            : new Date(inv.expiresAt).getTime() <= now
+              ? "Expired"
+              : "Pending";
+        return { ...inv, status };
+      });
       res.json({
-        items: await db.invitation.findMany({
-          where: { eventId: req.eventId },
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            roles: true,
-            customRoleIds: true,
-            departmentIds: true,
-            kind: true,
-            createdAt: true,
-            expiresAt: true,
-            acceptedAt: true,
-          },
-          orderBy: { createdAt: "desc" },
-        }),
+        items:
+          statusFilter === "all"
+            ? mapped
+            : mapped.filter(
+                (i: any) => i.status.toLowerCase() === statusFilter,
+              ),
+        requireInstitutionalInvites:
+          process.env.REQUIRE_INSTITUTIONAL_INVITES === "true",
       });
     }),
   );
@@ -153,16 +185,66 @@ export function registerOperations(router: Router, c: any) {
     wrap(async (req: any, res: any) => {
       requireAccess(req, "users", "manage");
       await serial(async (tx: any) => {
-        const invitation = await tx.invitation.findFirstOrThrow({
-          where: { id: req.params.id, eventId: req.eventId, acceptedAt: null },
+        const invitation = await tx.invitation.findFirst({
+          where: { id: req.params.id, eventId: req.eventId },
         });
+        if (!invitation) fail("Invitation not found", 404);
+        if (invitation.acceptedAt)
+          fail("Accepted invitations cannot be revoked", 409);
+        if (
+          invitation.revokedAt ||
+          new Date(invitation.expiresAt).getTime() <= 86400000
+        )
+          fail("Invitation already revoked", 409);
+        const now = new Date();
         await tx.invitation.update({
           where: { id: invitation.id },
-          data: { expiresAt: new Date(0) },
+          data: { revokedAt: now, expiresAt: new Date(0) },
         });
         await audit(tx, req, "invitation revoked", "users", invitation.id);
       });
       res.json({ ok: true });
+    }),
+  );
+  router.post(
+    "/invitations/:id/resend",
+    wrap(async (req: any, res: any) => {
+      requireAccess(req, "users", "manage");
+      const raw = token();
+      const updated = await serial(async (tx: any) => {
+        const invitation = await tx.invitation.findFirst({
+          where: { id: req.params.id, eventId: req.eventId },
+        });
+        if (!invitation) fail("Invitation not found", 404);
+        if (invitation.acceptedAt)
+          fail("Accepted invitations cannot be resent", 409);
+        if (
+          invitation.revokedAt ||
+          new Date(invitation.expiresAt).getTime() <= 86400000
+        )
+          fail("Revoked invitations cannot be resent; create a new invitation", 409);
+        const nextExpiresAt = new Date(Date.now() + 48 * 3600000);
+        const next = await tx.invitation.update({
+          where: { id: invitation.id },
+          data: {
+            tokenHash: hash(raw),
+            expiresAt: nextExpiresAt,
+            deliveryStatus: "pending",
+            lastDeliveryError: null,
+          },
+        });
+        await audit(tx, req, "invitation resent", "users", invitation.id, undefined, {
+          email: invitation.email,
+          kind: invitation.kind,
+        });
+        return next;
+      });
+      const delivery = await dispatchInvitationDelivery({
+        db,
+        invitation: updated,
+        rawToken: raw,
+      });
+      res.json({ ok: true, ...delivery });
     }),
   );
   router.get(

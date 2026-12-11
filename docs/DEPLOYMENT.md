@@ -140,3 +140,23 @@ If a deployment fails after database changes or data corruption occurs:
 - **Automated daily backups**: Retained for **14–30 days**.
 - **Weekly off-site encrypted snapshots**: Retained through **hackathon closeout + 90 days** for audit and financial reconciliation.
 - **S3 Document Bucket**: Enable bucket versioning and server-side encryption (`AES256` or `aws:kms`) and block all public access.
+
+---
+
+## 8. Transactional Email & Staged Institutional Identity Transition
+
+### Mail Provider Configuration
+Set `MAIL_PROVIDER` in production to a live delivery transport (`smtp` or `resend`):
+- **SMTP (`MAIL_PROVIDER=smtp`)**: configure `MAIL_FROM`, `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_SECURE` (`true` for port `465`), `SMTP_USER`, and `SMTP_PASS`.
+- **Resend (`MAIL_PROVIDER=resend`)**: configure `MAIL_FROM` and `MAIL_API_KEY`.
+- Never use `MAIL_PROVIDER=capture` in production (`validateRuntimeConfig` rejects it). Never commit SMTP passwords or API keys into Git.
+
+### Staged Rollout for Official Institutional Emails (`INSTITUTIONAL_EMAIL_DOMAINS`)
+1. **Stage 1 (Current Safe Baseline — `REQUIRE_INSTITUTIONAL_INVITES=false`)**:
+   - Existing accounts (including the primary Super Admin login) remain valid without locking out non-institutional login emails.
+   - Organizers add their `@gehu.ac.in` email in **Profile** and confirm ownership via a single-use 30-minute hashed verification link (`POST /api/v1/profile/institutional-email/send-verification`).
+   - New organizers invited via institutional email and delivered over email are automatically marked verified upon completing the activation link (`POST /api/v1/invitations/accept`).
+2. **Stage 2 (New Invite Onboarding Enforcement — Opt-In)**:
+   - Once production SMTP/Resend delivery is confirmed healthy, set `REQUIRE_INSTITUTIONAL_INVITES=true` so newly created `invite` links require an address matching `INSTITUTIONAL_EMAIL_DOMAINS`. Existing users and `recovery` links remain unaffected.
+3. **Stage 3 (Global Enforcement — Explicit Approval Required)**:
+   - Only enable mandatory verified institutional identity across existing accounts after all active organizers show `Verified` institutional emails in `Users & Permissions` and leadership explicitly approves the cutover.

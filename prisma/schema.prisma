@@ -18,9 +18,25 @@ model User {
   avatarMimeType               String?
   passwordHash                 String
   status                       String       @default("Active")
-  createdAt                    DateTime     @default(now())
+  createdAt                    DateTime                 @default(now())
   sessions                     Session[]
   memberships                  Membership[]
+  verificationTokens           EmailVerificationToken[]
+}
+
+model EmailVerificationToken {
+  id                 String    @id @default(cuid())
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  institutionalEmail String
+  tokenHash          String    @unique
+  expiresAt          DateTime
+  consumedAt         DateTime?
+  revokedAt          DateTime?
+  createdAt          DateTime  @default(now())
+
+  @@index([userId, consumedAt, revokedAt])
+  @@index([institutionalEmail])
 }
 
 model Session {
@@ -36,19 +52,26 @@ model Session {
 }
 
 model Invitation {
-  id            String    @id @default(cuid())
-  email         String
-  name          String
-  eventId       String
-  roles         String[]
-  customRoleIds String[]  @default([])
-  departmentIds String[]
-  tokenHash     String    @unique
-  expiresAt     DateTime
-  acceptedAt    DateTime?
-  invitedBy     String
-  kind          String    @default("invite")
-  createdAt     DateTime  @default(now())
+  id                String    @id @default(cuid())
+  email             String
+  name              String
+  eventId           String
+  roles             String[]
+  customRoleIds     String[]  @default([])
+  departmentIds     String[]
+  tokenHash         String    @unique
+  expiresAt         DateTime
+  acceptedAt        DateTime?
+  revokedAt         DateTime?
+  deliveryStatus    String    @default("pending")
+  lastSentAt        DateTime?
+  sentCount         Int       @default(0)
+  lastDeliveryError String?
+  invitedBy         String
+  kind              String    @default("invite")
+  createdAt         DateTime  @default(now())
+
+  @@index([eventId, email, acceptedAt, revokedAt])
 }
 
 model Membership {

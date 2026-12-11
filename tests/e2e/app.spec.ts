@@ -242,7 +242,7 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
   await expect(row).toBeVisible();
   page.once("dialog", (d) => d.accept());
   await row.getByRole("button", { name: "Revoke" }).click();
-  await expect(row.getByText("Expired / Revoked")).toBeVisible();
+  await expect(row.getByText("Revoked", { exact: true })).toBeVisible();
 });
 test("manages spreadsheet import preview, confirmation, batch history, and safe rollback", async ({
   page,
@@ -644,4 +644,87 @@ test("manages organizer profile, institutional email status, and secure avatar u
   // Remove photo cleanly.
   await page.getByRole("button", { name: "Remove photo" }).click();
   await expect(page.getByRole("button", { name: "Upload photo" })).toBeVisible();
+});
+
+test("supports institutional invitation onboarding, resend, invalid-link UX, and profile verification end-to-end", async ({
+  page,
+  browser,
+}) => {
+  // 1. Friendly invalid-token activation screen without form crash.
+  const badCtx = await browser.newContext();
+  const badPage = await badCtx.newPage();
+  await badPage.goto("/?invite=notavalidtoken");
+  await expect(badPage.getByRole("alert")).toContainText("malformed");
+  await expect(badPage.getByRole("link", { name: "Back to sign in" })).toBeVisible();
+  await badCtx.close();
+
+  // 2. Invite new organizer using official institutional email & resend from Invitations tab.
+  const instInviteEmail = `e2e.org.${Date.now()}@gehu.ac.in`;
+  await page
+    .getByRole("button", { name: "Users & Permissions", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Invite user" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Name", { exact: true }).fill("E2E Institutional Lead");
+  await dialog.getByLabel("Email", { exact: true }).fill(instInviteEmail);
+  await dialog.getByLabel("Viewer", { exact: true }).check();
+  await dialog.getByRole("button", { name: "Create invitation" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Share this link privately" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  await page.getByRole("button", { name: /Invitations/ }).click();
+  const invRow = page.locator("tr", { hasText: instInviteEmail });
+  await expect(invRow).toBeVisible();
+  await expect(invRow.getByText("Pending", { exact: true })).toBeVisible();
+  await invRow.getByRole("button", { name: "Resend" }).click();
+  const rotatedLink = await page.getByLabel("Activation link").inputValue();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  // 3. Activate via link -> auto-verified institutional badge in Profile.
+  const orgCtx = await browser.newContext();
+  const orgPage = await orgCtx.newPage();
+  await orgPage.goto(rotatedLink);
+  await expect(orgPage.getByText("E2E Institutional Lead")).toBeVisible();
+  await expect(orgPage.getByText(/verifies your institutional/i)).toBeVisible();
+  await orgPage.getByLabel("Password", { exact: true }).fill(credentials().password);
+  await orgPage.getByRole("button", { name: "Activate account" }).click();
+  await expect(orgPage.getByText("Your password is set.")).toBeVisible();
+  await orgPage.getByRole("link", { name: "Continue to sign in" }).click();
+  await orgPage.getByLabel("Email address").fill(instInviteEmail);
+  await orgPage.getByLabel("Password", { exact: true }).fill(credentials().password);
+  await orgPage.getByRole("button", { name: "Enter command center" }).click();
+  await orgPage.getByRole("button", { name: "Profile", exact: true }).click();
+  await expect(
+    orgPage.locator(".institutional-status-head").getByText("Verified", { exact: true }),
+  ).toBeVisible();
+
+  // 4. Update institutional email on Profile -> Unverified -> Send verification email -> verify via captured mail link.
+  const nextInst = `e2e.changed.${Date.now()}@gehu.ac.in`;
+  await orgPage.getByLabel("Institutional email").fill(nextInst);
+  await orgPage.getByRole("button", { name: "Save profile" }).click();
+  await expect(
+    orgPage.locator(".institutional-status-head").getByText("Unverified", { exact: true }),
+  ).toBeVisible();
+  await orgPage.getByRole("button", { name: "Send verification email" }).click();
+  await expect(orgPage.getByText(/Verification link sent to/i)).toBeVisible();
+
+  const captureLines = readFileSync(".data-test/mail-capture.jsonl", "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const mailEntry = [...captureLines].reverse().find((m) => m.to === nextInst);
+  expect(mailEntry).toBeTruthy();
+  const verifyUrl = mailEntry.text.match(/https?:\/\/[^\s]+verifyEmail=[0-9a-f]{64}/)![0];
+
+  await orgPage.goto(verifyUrl);
+  await orgPage.getByRole("button", { name: "Confirm institutional email" }).click();
+  await expect(orgPage.getByText(/Institutional email verified/i)).toBeVisible();
+  await orgPage.getByRole("link", { name: "Return to workspace" }).click();
+  await orgPage.getByRole("button", { name: "Profile", exact: true }).click();
+  await expect(
+    orgPage.locator(".institutional-status-head").getByText("Verified", { exact: true }),
+  ).toBeVisible();
+  await orgCtx.close();
 });

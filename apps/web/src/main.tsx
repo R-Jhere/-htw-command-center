@@ -154,9 +154,15 @@ function App() {
         </div>
       </main>
     );
-  if (!me.data)
+  const searchParams = new URLSearchParams(location.search);
+  const hasVerifyEmail = Boolean(searchParams.get("verifyEmail"));
+  const hasInvite = Boolean(searchParams.get("invite"));
+  if (!me.data || hasVerifyEmail || hasInvite)
     return (
-      <Login onDone={() => client.invalidateQueries({ queryKey: ["me"] })} />
+      <Login
+        isAuthenticated={Boolean(me.data)}
+        onDone={() => client.invalidateQueries({ queryKey: ["me"] })}
+      />
     );
   const membership = me.data.memberships.find((m:any)=>m.eventId===selectedEvent)||me.data.memberships[0];
   if (!membership)

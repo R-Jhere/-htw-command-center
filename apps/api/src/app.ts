@@ -20,6 +20,11 @@ import {
 } from "./storage";
 import { parseInstitutionalDomains } from "./config";
 import { AVATAR_MAX_BYTES, inspectAvatarBuffer } from "./avatar";
+import {
+  buildVerificationEmail,
+  dispatchInvitationDelivery,
+  sendMail,
+} from "./mail";
 import path from "node:path";
 import { db } from "./db";
 import {
@@ -48,6 +53,7 @@ import {
   roles,
   date,
   validateInstitutionalEmail,
+  normalizeEmail,
   profileUpdateSchema,
   computeProfileCompletion,
   type Access,
@@ -201,7 +207,7 @@ const loginIpTotalLimiter = rateLimit({
   legacyHeaders: false,
   message: rateLimitMessage,
 });
-// 4. Separate invitation activation limiters block token brute-force while allowing campus onboarding.
+// 4. Separate invitation and verification limiters block token brute-force while allowing campus onboarding.
 const inviteFailLimiter = createFailureRateLimiter(20, authWindowMs);
 const inviteTotalLimiter = rateLimit({
   windowMs: authWindowMs,
@@ -210,6 +216,31 @@ const inviteTotalLimiter = rateLimit({
   legacyHeaders: false,
   message: rateLimitMessage,
 });
+const verifyTokenFailLimiter = createFailureRateLimiter(20, authWindowMs);
+const verifyTokenTotalLimiter = rateLimit({
+  windowMs: authWindowMs,
+  limit: 80,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: rateLimitMessage,
+});
+const verificationSendLimiter = rateLimit({
+  windowMs: authWindowMs,
+  limit: 8,
+  keyGenerator: (req) => (req as AuthRequest).user?.id || req.ip || "unknown",
+  validate: false,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: {
+    error: "Too many verification email requests. Please wait before trying again.",
+  },
+});
+const maskEmail = (email: string) => {
+  const [local = "", domain = ""] = email.split("@");
+  if (!domain) return "***";
+  const prefix = local.slice(0, Math.min(2, local.length));
+  return `${prefix}***@${domain}`;
+};
 const permittedDomains = () =>
   parseInstitutionalDomains(process.env.INSTITUTIONAL_EMAIL_DOMAINS);
 
@@ -427,6 +458,69 @@ app.post(
     });
   }),
 );
+app.get(
+  "/api/v1/invitations/preview",
+  inviteTotalLimiter,
+  inviteFailLimiter,
+  wrap(async (req, res) => {
+    const tokenParam = z
+      .string()
+      .regex(/^[0-9a-f]{64}$/i, "This activation link is malformed or incomplete")
+      .parse(req.query.token);
+    const invitation = await db.invitation.findUnique({
+      where: { tokenHash: hash(tokenParam.toLowerCase()) },
+      select: {
+        kind: true,
+        name: true,
+        email: true,
+        expiresAt: true,
+        acceptedAt: true,
+        revokedAt: true,
+        deliveryStatus: true,
+      },
+    });
+    if (!invitation) {
+      fail("This invitation link is invalid or no longer active", 404);
+    }
+    if (invitation.acceptedAt) {
+      fail(
+        "This invitation has already been accepted. Sign in with your password.",
+        410,
+      );
+    }
+    if (
+      invitation.revokedAt ||
+      new Date(invitation.expiresAt).getTime() <= 86400000
+    ) {
+      fail(
+        "This invitation was revoked by an administrator. Request a new invitation.",
+        410,
+      );
+    }
+    if (invitation.expiresAt <= new Date()) {
+      fail(
+        "This invitation has expired. Ask your organizer lead to resend it.",
+        410,
+      );
+    }
+    const instOk = validateInstitutionalEmail(
+      invitation.email,
+      permittedDomains(),
+    ).ok;
+    res.json({
+      valid: true,
+      status: "pending",
+      kind: invitation.kind,
+      name: invitation.name,
+      maskedEmail: maskEmail(invitation.email),
+      institutionalVerifiedOnAccept:
+        invitation.kind === "invite" &&
+        instOk &&
+        ["sent", "captured"].includes(invitation.deliveryStatus),
+      expiresAt: invitation.expiresAt,
+    });
+  }),
+);
 app.post(
   "/api/v1/invitations/accept",
   inviteTotalLimiter,
@@ -434,64 +528,190 @@ app.post(
   wrap(async (req, res) => {
     const input = z
       .object({
-        token: z.string().length(64),
+        token: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/i, "This activation link is invalid or malformed"),
         password: z.string().min(12).max(128),
       })
       .parse(req.body);
     const passwordHash = await bcrypt.hash(input.password, 12);
-    await db.$transaction(async (tx) => {
-      const invitation = await tx.invitation.findUnique({
-        where: { tokenHash: hash(input.token) },
-      });
-      if (
-        !invitation ||
-        invitation.acceptedAt ||
-        invitation.expiresAt < new Date()
-      )
-        fail("Invitation expired or already used");
-      const claimed = await tx.invitation.updateMany({
-        where: { id: invitation!.id, acceptedAt: null },
-        data: { acceptedAt: new Date() },
-      });
-      if (claimed.count !== 1) fail("Invitation already used", 409);
-      let user;
-      if (invitation!.kind === "recovery") {
-        user = await tx.user.update({
-          where: { email: invitation!.email },
-          data: { passwordHash },
+    const now = new Date();
+    const domains = permittedDomains();
+    await db.$transaction(
+      async (tx) => {
+        const invitation = await tx.invitation.findUnique({
+          where: { tokenHash: hash(input.token.toLowerCase()) },
         });
-        await tx.session.deleteMany({ where: { userId: user.id } });
-      } else {
-        user = await tx.user.create({
+        if (
+          !invitation ||
+          invitation.acceptedAt ||
+          invitation.revokedAt ||
+          new Date(invitation.expiresAt).getTime() <= 86400000 ||
+          invitation.expiresAt < now
+        )
+          fail("Invitation expired, revoked, or already used");
+        const claimed = await tx.invitation.updateMany({
+          where: {
+            id: invitation.id,
+            acceptedAt: null,
+            revokedAt: null,
+            expiresAt: { gt: now },
+          },
+          data: { acceptedAt: now },
+        });
+        if (claimed.count !== 1)
+          fail("Invitation already used or expired", 409);
+        let user;
+        if (invitation.kind === "recovery") {
+          user = await tx.user.update({
+            where: { email: invitation.email },
+            data: { passwordHash },
+          });
+          await tx.session.deleteMany({ where: { userId: user.id } });
+        } else {
+          const duplicate = await tx.user.findFirst({
+            where: {
+              OR: [
+                { email: invitation.email },
+                { institutionalEmail: invitation.email },
+              ],
+            },
+            select: { id: true },
+          });
+          if (duplicate) {
+            fail(
+              "An account with this email or institutional email already exists",
+              409,
+            );
+          }
+          const isInstitutional = validateInstitutionalEmail(
+            invitation.email,
+            domains,
+          ).ok;
+          const verifiedByEmail =
+            isInstitutional &&
+            ["sent", "captured"].includes(invitation.deliveryStatus);
+          user = await tx.user.create({
+            data: {
+              email: invitation.email,
+              name: invitation.name,
+              passwordHash,
+              institutionalEmail: isInstitutional ? invitation.email : null,
+              institutionalEmailVerifiedAt: verifiedByEmail ? now : null,
+            },
+          });
+          await tx.membership.create({
+            data: {
+              eventId: invitation.eventId,
+              userId: user.id,
+              roles: invitation.roles,
+              customRoleIds: invitation.customRoleIds,
+              departmentIds: invitation.departmentIds,
+            },
+          });
+        }
+        await tx.auditLog.create({
           data: {
-            email: invitation!.email,
-            name: invitation!.name,
-            passwordHash,
+            eventId: invitation.eventId,
+            actorId: user.id,
+            action:
+              invitation.kind === "recovery"
+                ? "password recovered"
+                : "invitation accepted",
+            module: "auth",
+            after: {
+              kind: invitation.kind,
+              institutionalEmailVerified:
+                invitation.kind === "invite" &&
+                Boolean(user.institutionalEmailVerifiedAt),
+            },
           },
         });
-        await tx.membership.create({
-          data: {
-            eventId: invitation!.eventId,
-            userId: user.id,
-            roles: invitation!.roles,
-            customRoleIds: invitation!.customRoleIds,
-            departmentIds: invitation!.departmentIds,
-          },
-        });
-      }
-      await tx.auditLog.create({
-        data: {
-          eventId: invitation!.eventId,
-          actorId: user.id,
-          action:
-            invitation!.kind === "recovery"
-              ? "password recovered"
-              : "invitation accepted",
-          module: "auth",
-        },
-      });
-    });
+      },
+      { isolationLevel: "Serializable" },
+    );
     res.json({ ok: true });
+  }),
+);
+app.post(
+  "/api/v1/auth/verify-institutional-email",
+  verifyTokenTotalLimiter,
+  verifyTokenFailLimiter,
+  wrap(async (req, res) => {
+    const input = z
+      .object({
+        token: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/i, "Verification link is invalid or malformed"),
+      })
+      .parse(req.body);
+    const now = new Date();
+    const domains = permittedDomains();
+    await db.$transaction(
+      async (tx) => {
+        const verification = await tx.emailVerificationToken.findUnique({
+          where: { tokenHash: hash(input.token.toLowerCase()) },
+          include: { user: true },
+        });
+        if (
+          !verification ||
+          verification.consumedAt ||
+          verification.revokedAt ||
+          verification.expiresAt <= now ||
+          verification.user.status !== "Active" ||
+          verification.user.institutionalEmail !==
+            verification.institutionalEmail ||
+          !validateInstitutionalEmail(verification.institutionalEmail, domains).ok
+        ) {
+          fail("Verification link is invalid or has expired", 400);
+        }
+        const claimed = await tx.emailVerificationToken.updateMany({
+          where: {
+            id: verification.id,
+            consumedAt: null,
+            revokedAt: null,
+            expiresAt: { gt: now },
+          },
+          data: { consumedAt: now },
+        });
+        if (claimed.count !== 1) {
+          fail("Verification link has already been used or expired", 409);
+        }
+        await tx.user.update({
+          where: { id: verification.userId },
+          data: { institutionalEmailVerifiedAt: now },
+        });
+        await tx.emailVerificationToken.updateMany({
+          where: {
+            userId: verification.userId,
+            consumedAt: null,
+            revokedAt: null,
+            NOT: { id: verification.id },
+          },
+          data: { revokedAt: now },
+        });
+        await tx.auditLog.create({
+          data: {
+            eventId: null,
+            actorId: verification.userId,
+            action: "institutional email verified",
+            module: "profile",
+            recordId: verification.userId,
+            after: {
+              institutionalEmail: verification.institutionalEmail,
+              verifiedAt: now,
+            },
+            requestId: req.requestId,
+          },
+        });
+      },
+      { isolationLevel: "Serializable" },
+    );
+    res.json({
+      ok: true,
+      message:
+        "Institutional email verified. Sign in to view your updated organizer profile.",
+    });
   }),
 );
 app.use("/api/v1", authenticate);
@@ -619,6 +839,16 @@ app.patch(
         const nextVerifiedAt = institutionalChanged
           ? null
           : before.institutionalEmailVerifiedAt;
+        if (institutionalChanged) {
+          await tx.emailVerificationToken.updateMany({
+            where: {
+              userId: req.user!.id,
+              consumedAt: null,
+              revokedAt: null,
+            },
+            data: { revokedAt: new Date() },
+          });
+        }
         const after = await tx.user.update({
           where: { id: req.user!.id },
           data: {
@@ -693,6 +923,130 @@ app.delete(
   "/api/v1/profile/avatar",
   wrap(async (req, res) => {
     await handleAvatarDelete(req, res, req.user!.id, false);
+  }),
+);
+app.post(
+  "/api/v1/profile/institutional-email/send-verification",
+  verificationSendLimiter,
+  wrap(async (req, res) => {
+    const domains = permittedDomains();
+    const raw = token();
+    const cooldownSeconds = Number(
+      process.env.VERIFICATION_COOLDOWN_SECONDS || 60,
+    );
+    const cooldownMs =
+      Number.isFinite(cooldownSeconds) && cooldownSeconds > 0
+        ? cooldownSeconds * 1000
+        : 60000;
+    const now = new Date();
+    const issued = await db.$transaction(async (tx) => {
+      const current = await tx.user.findUniqueOrThrow({
+        where: { id: req.user!.id },
+        select: {
+          id: true,
+          name: true,
+          institutionalEmail: true,
+          institutionalEmailVerifiedAt: true,
+        },
+      });
+      if (!current.institutionalEmail) {
+        fail("Add and save an institutional email on your profile first", 400);
+      }
+      const domainCheck = validateInstitutionalEmail(
+        current.institutionalEmail,
+        domains,
+      );
+      if (!domainCheck.ok || !domainCheck.value) {
+        fail("Institutional email is outside permitted domains", 400);
+      }
+      if (current.institutionalEmailVerifiedAt) {
+        fail("Your institutional email is already verified", 400);
+      }
+      const recent = await tx.emailVerificationToken.findFirst({
+        where: { userId: req.user!.id },
+        orderBy: { createdAt: "desc" },
+        select: { createdAt: true },
+      });
+      if (recent && now.getTime() - recent.createdAt.getTime() < cooldownMs) {
+        fail(
+          "Please wait before requesting another verification email",
+          429,
+        );
+      }
+      await tx.emailVerificationToken.updateMany({
+        where: {
+          userId: req.user!.id,
+          consumedAt: null,
+          revokedAt: null,
+        },
+        data: { revokedAt: now },
+      });
+      const tokenRow = await tx.emailVerificationToken.create({
+        data: {
+          userId: req.user!.id,
+          institutionalEmail: domainCheck.value,
+          tokenHash: hash(raw),
+          expiresAt: new Date(now.getTime() + 30 * 60 * 1000),
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          eventId: null,
+          actorId: req.user!.id,
+          action: "verification email requested",
+          module: "profile",
+          recordId: req.user!.id,
+          after: { institutionalEmail: domainCheck.value },
+          requestId: req.requestId,
+        },
+      });
+      return {
+        tokenId: tokenRow.id,
+        recipientName: current.name,
+        institutionalEmail: domainCheck.value,
+      };
+    });
+    const origin = (
+      process.env.APP_ORIGIN?.trim() || "http://localhost:5173"
+    ).replace(/\/+$/, "");
+    const delivery = await sendMail({
+      to: issued.institutionalEmail,
+      ...buildVerificationEmail({
+        recipientName: issued.recipientName,
+        institutionalEmail: issued.institutionalEmail,
+        verificationUrl: `${origin}/?verifyEmail=${raw}`,
+        expiresInMinutes: 30,
+      }),
+    });
+    if (delivery.status === "failed" || delivery.status === "skipped") {
+      await db.emailVerificationToken.updateMany({
+        where: { id: issued.tokenId, consumedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await db.auditLog.create({
+        data: {
+          eventId: null,
+          actorId: req.user!.id,
+          action: "verification delivery failed",
+          module: "profile",
+          recordId: req.user!.id,
+          after: {
+            provider: delivery.provider,
+            error: delivery.error || "Delivery failed",
+          },
+          requestId: req.requestId,
+        },
+      });
+      return res.status(503).json({
+        error:
+          "Unable to send verification email right now. Check mail delivery configuration or try again later.",
+      });
+    }
+    res.json({
+      ok: true,
+      deliveryStatus: delivery.status,
+      expiresInMinutes: 30,
+    });
   }),
 );
 app.post(
@@ -1161,29 +1515,51 @@ router.post(
     requireAccess(req, "users", "manage");
     const data = z
       .object({
-        email: z.string().email(),
-        name: z.string().min(1).max(100),
+        email: z.string().email().max(254),
+        name: z.string().trim().min(1).max(100),
         roles: z.array(z.enum(roles)),
         customRoleIds: z.array(z.string()).default([]),
         departmentIds: z.array(z.string()).default([]),
         kind: z.enum(["invite", "recovery"]).default("invite"),
       })
       .parse(req.body);
+    const normalizedEmail = normalizeEmail(data.email);
+    if (!normalizedEmail) fail("Enter a valid email address");
     if (!data.roles.length && !data.customRoleIds.length)
       fail("Assign at least one role");
+    if (
+      data.kind === "invite" &&
+      process.env.REQUIRE_INSTITUTIONAL_INVITES === "true"
+    ) {
+      const check = validateInstitutionalEmail(
+        normalizedEmail,
+        permittedDomains(),
+      );
+      if (!check.ok) fail(check.error, 400);
+    }
     if (
       (await db.accessRole.count({
         where: { id: { in: data.customRoleIds }, eventId: req.eventId },
       })) !== data.customRoleIds.length
     )
       fail("Invalid custom roles");
-    const existing = await db.user.findUnique({
-      where: { email: data.email.toLowerCase() },
+    const existing = await db.user.findFirst({
+      where: {
+        OR: [
+          { email: normalizedEmail },
+          { institutionalEmail: normalizedEmail },
+        ],
+      },
     });
-    if (data.kind === "invite" && existing) fail("User already exists");
+    if (data.kind === "invite" && existing)
+      fail(
+        "An organizer account with this email or institutional email already exists",
+        409,
+      );
     if (
       data.kind === "recovery" &&
       (!existing ||
+        existing.email !== normalizedEmail ||
         !(await db.membership.findUnique({
           where: {
             eventId_userId: { eventId: req.eventId!, userId: existing.id },
@@ -1195,30 +1571,49 @@ router.post(
       where: { id: { in: data.departmentIds }, eventId: req.eventId },
     });
     if (count !== data.departmentIds.length) fail("Invalid departments");
+    const duplicateInvite = await db.invitation.findFirst({
+      where: {
+        eventId: req.eventId!,
+        email: normalizedEmail,
+        kind: data.kind,
+        acceptedAt: null,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: { id: true },
+    });
+    if (duplicateInvite) {
+      fail(
+        "An active pending invitation already exists for this email. Resend or revoke it from the Invitations tab.",
+        409,
+      );
+    }
     const raw = token();
-    await db.$transaction(async (tx) => {
-      await tx.invitation.create({
+    const created = await db.$transaction(async (tx) => {
+      const invitation = await tx.invitation.create({
         data: {
           ...data,
-          email: data.email.toLowerCase(),
+          email: normalizedEmail,
           eventId: req.eventId!,
           invitedBy: req.user!.id,
           tokenHash: hash(raw),
           expiresAt: new Date(Date.now() + 48 * 3600000),
+          deliveryStatus: "pending",
         },
       });
-      await audit(tx, req, "invite", "users", data.email, undefined, {
-        email: data.email,
+      await audit(tx, req, "invite", "users", normalizedEmail, undefined, {
+        email: normalizedEmail,
         roles: data.roles,
         kind: data.kind,
       });
+      return invitation;
     });
-    res
-      .status(201)
-      .json({
-        url: process.env.APP_ORIGIN + "/?invite=" + raw,
-        expiresInHours: 48,
-      });
+    const delivery = await dispatchInvitationDelivery({
+      db,
+      invitation: created,
+      rawToken: raw,
+    });
+    res.status(201).json(delivery);
   }),
 );
 router.patch(
