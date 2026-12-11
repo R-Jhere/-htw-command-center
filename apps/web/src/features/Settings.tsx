@@ -70,6 +70,15 @@ export function EventSettings({
     f("startDate", "Tentative start date", "date", undefined, true),
     f("endDate", "Tentative end date", "date", undefined, true),
     f("durationHours", "Hackathon duration (hours)", "number"),
+    f("timezone", "Event timezone", "select", [
+      "Asia/Kolkata",
+      "UTC",
+      "Asia/Dubai",
+      "Asia/Singapore",
+      "Europe/London",
+      "America/New_York",
+      "America/Los_Angeles",
+    ]),
     f("status", "Event status", "select", [
       "Proposed",
       "Confirmed",

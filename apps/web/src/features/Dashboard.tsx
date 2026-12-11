@@ -17,15 +17,26 @@ import {
   Wallet,
   Zap,
 } from "lucide-react";
-import { progress } from "../../../../packages/shared/domain";
+import {
+  compareTasks,
+  progress,
+} from "../../../../packages/shared/domain";
 import { api, money, shortDate, today } from "../lib/api";
-import { Badge, Empty, ErrorBox } from "../components/ui";
+import {
+  Badge,
+  BlockedIndicator,
+  DeadlineBadge,
+  Empty,
+  ErrorBox,
+  PriorityBadge,
+} from "../components/ui";
 import {
   BudgetAllocationChart,
   FundingSourcesChart,
   PlannedVsActualChart,
   SponsorshipCashChart,
   SponsorshipPipelineChart,
+  TaskWorkloadAnalytics,
 } from "./Analytics";
 export function Dashboard({
   eventId,
@@ -60,9 +71,8 @@ export function Dashboard({
     );
   const nextTasks = [...tasks]
     .filter((t: any) => !["Completed", "Cancelled"].includes(t.status))
-    .sort((a: any, b: any) =>
-      (a.deadline || "z").localeCompare(b.deadline || "z"),
-    );
+    .sort((a: any, b: any) => compareTasks(a, b, "priority"));
+  const importantTasks = nextTasks.filter((t: any) => t.isImportant);
   const days = Math.max(
     0,
     Math.ceil((Date.parse(event.startDate) - Date.parse(today())) / 86400000),
@@ -70,89 +80,118 @@ export function Dashboard({
   if (actionOnly)
     return (
       <>
-        <div className="stats-grid">
-          <Stat
-            title="My open tasks"
-            value={
-              tasks.filter(
-                (t: any) =>
-                  t.assignedUserId === user.id &&
-                  !["Completed", "Cancelled"].includes(t.status),
-              ).length
-            }
-            detail="Assigned directly to you"
-            icon={CheckSquare}
-            color="lime"
-          />
-          <Stat
-            title="Overdue tasks"
-            value={
-              tasks.filter(
-                (t: any) =>
-                  t.deadline < today() &&
-                  !["Completed", "Cancelled"].includes(t.status),
-              ).length
-            }
-            detail="Past their deadline"
-            icon={CalendarDays}
-            color="pink"
-          />
-          <Stat
-            title="Pending decisions"
-            value={pending.length}
-            detail="Includes updated proposals"
-            icon={ShieldCheck}
-            color="yellow"
-          />
-          <Stat
-            title="Staffing gaps"
-            value={openSlots}
-            detail="Open department assignments"
-            icon={Users}
-            color="blue"
-          />
-        </div>
-        <TaskPanel tasks={nextTasks} go={go} />
-        <div className="two-col">
-          <section className="panel">
-            <PanelTitle title="Sponsor follow-ups" />
-            <div className="panel-body">
-              {(d.sponsors || [])
-                .filter((s: any) => s.followUp && s.followUp <= today())
-                .map((s: any) => (
-                  <button
-                    className="list-row"
-                    key={s.id}
-                    onClick={() => go("sponsors")}
-                  >
-                    {s.name}
-                    <Badge>{shortDate(s.followUp)}</Badge>
-                  </button>
-                ))}
-              {!(d.sponsors || []).some(
-                (s: any) => s.followUp && s.followUp <= today(),
-              ) && <Empty title="No follow-ups due" />}
+        {d.myTaskSummary && (
+          <>
+            <div className="section-label">
+              <span>MY TASK OVERVIEW</span>
+              <span className="muted">Assigned directly to your organizer account</span>
             </div>
-          </section>
+            <div className="stats-grid my-stats-grid">
+              <Stat
+                title="My open tasks"
+                value={d.myTaskSummary.open}
+                detail="All active assigned work"
+                icon={CheckSquare}
+                color="lime"
+                onClick={() => go("my-tasks")}
+              />
+              <Stat
+                title="My overdue"
+                value={d.myTaskSummary.overdue}
+                detail="Needs immediate recovery"
+                icon={CalendarDays}
+                color="pink"
+                onClick={() => go("my-tasks")}
+              />
+              <Stat
+                title="My due soon"
+                value={d.myTaskSummary.dueToday + d.myTaskSummary.dueSoon}
+                detail={`${d.myTaskSummary.dueToday} due today · ${d.myTaskSummary.dueSoon} within 72h`}
+                icon={Zap}
+                color="yellow"
+                onClick={() => go("my-tasks")}
+              />
+              <Stat
+                title="My blocked"
+                value={d.myTaskSummary.blocked}
+                detail="Waiting on prerequisites or blockers"
+                icon={ShieldCheck}
+                color="pink"
+                onClick={() => go("my-tasks")}
+              />
+              <Stat
+                title="My completed"
+                value={d.myTaskSummary.completed}
+                detail="Finished organizer items"
+                icon={CheckCircle2}
+                color="green"
+                onClick={() => go("my-tasks")}
+              />
+              <Stat
+                title="My important"
+                value={d.myTaskSummary.important}
+                detail={`${d.myTaskSummary.critical} critical priority`}
+                icon={TrendingUp}
+                color="blue"
+                onClick={() => go("my-tasks")}
+              />
+            </div>
+          </>
+        )}
+        <div className="two-col">
+          <TaskPanel
+            title="Attention required"
+            subtitle="Critical, overdue, due-soon, and blocked tasks inside your scope."
+            tasks={importantTasks.slice(0, 6)}
+            go={go}
+          />
           <section className="panel">
-            <PanelTitle title="Blockers" />
+            <PanelTitle title="Blockers & dependencies" />
             {tasks
-              .filter((t: any) => t.blocker || t.status === "Blocked")
+              .filter((t: any) => t.isBlocked)
+              .slice(0, 6)
               .map((t: any) => (
                 <button
                   className="list-row"
                   key={t.id}
                   onClick={() => go("tasks")}
                 >
-                  {t.title}
-                  <span>{t.blocker}</span>
+                  <span>
+                    <strong>{t.title}</strong>{" "}
+                    <PriorityBadge priority={t.priority} />
+                  </span>
+                  <span>{t.blockedReason || t.blocker || "Blocked"}</span>
                 </button>
               ))}
-            {!tasks.some((t: any) => t.blocker || t.status === "Blocked") && (
+            {!tasks.some((t: any) => t.isBlocked) && (
               <Empty title="No blockers recorded" />
             )}
           </section>
         </div>
+        {(d.sponsors || d.approvals) && (
+          <div className="stats-grid">
+            {d.approvals && (
+              <Stat
+                title="Pending decisions"
+                value={pending.length}
+                detail="Includes updated proposals"
+                icon={ShieldCheck}
+                color="yellow"
+                onClick={() => go("approvals")}
+              />
+            )}
+            {d.departments && (
+              <Stat
+                title="Staffing gaps"
+                value={openSlots}
+                detail="Open department assignments"
+                icon={Users}
+                color="blue"
+                onClick={() => go("departments")}
+              />
+            )}
+          </div>
+        )}
       </>
     );
   return (
@@ -243,7 +282,23 @@ export function Dashboard({
       </div>
       <div className="dashboard-grid">
         <div>
-          <TaskPanel tasks={nextTasks.slice(0, 4)} go={go} />
+          <TaskPanel
+            title={
+              importantTasks.length
+                ? "Attention & priority agenda"
+                : "Next on the agenda"
+            }
+            subtitle={
+              importantTasks.length
+                ? "Critical, overdue, due-soon, and blocked tasks requiring focus."
+                : "Small steps toward a big event."
+            }
+            tasks={(importantTasks.length ? importantTasks : nextTasks).slice(
+              0,
+              5,
+            )}
+            go={go}
+          />
           {d.departments && (
             <section className="panel">
               <PanelTitle
@@ -526,33 +581,98 @@ export function Dashboard({
               </div>
             </>
           )}
-          <div className="section-label">
-            <span>FINANCIAL ANALYTICS</span>
-            <span className="muted">Live database visualizations</span>
-          </div>
-          <div className="two-col finance-charts">
-            {d.budget && (
-              <>
-                <BudgetAllocationChart categories={d.budget} />
-                <PlannedVsActualChart
-                  categories={d.budget}
-                  expenses={d.expenses}
-                />
-              </>
-            )}
-            {d.sponsors && (
-              <>
-                <SponsorshipPipelineChart sponsors={d.sponsors} />
-                <SponsorshipCashChart
-                  targetPaise={event.sponsorshipTargetPaise}
-                  sponsors={d.sponsors}
-                />
-              </>
-            )}
-            {d.funding && <FundingSourcesChart funding={d.funding} />}
-          </div>
+          {(d.budget || d.sponsors || d.funding) && (
+            <>
+              <div className="section-label">
+                <span>FINANCIAL ANALYTICS</span>
+                <span className="muted">Live database visualizations</span>
+              </div>
+              <div className="two-col finance-charts">
+                {d.budget && (
+                  <>
+                    <BudgetAllocationChart categories={d.budget} />
+                    <PlannedVsActualChart
+                      categories={d.budget}
+                      expenses={d.expenses}
+                    />
+                  </>
+                )}
+                {d.sponsors && (
+                  <>
+                    <SponsorshipPipelineChart sponsors={d.sponsors} />
+                    <SponsorshipCashChart
+                      targetPaise={event.sponsorshipTargetPaise}
+                      sponsors={d.sponsors}
+                    />
+                  </>
+                )}
+                {d.funding && <FundingSourcesChart funding={d.funding} />}
+              </div>
+            </>
+          )}
         </>
       )}
+      {d.myTaskSummary && (
+        <section className="my-dashboard-summary">
+          <div className="section-label">
+            <span>MY TASK SUMMARY</span>
+            <span className="muted">
+              Personal queue for {user.name}
+            </span>
+          </div>
+          <div className="stats-grid my-stats-grid">
+            <Stat
+              title="My open tasks"
+              value={d.myTaskSummary.open}
+              detail="Assigned to you"
+              icon={CheckSquare}
+              color="lime"
+              onClick={() => go("my-tasks")}
+            />
+            <Stat
+              title="My overdue"
+              value={d.myTaskSummary.overdue}
+              detail="Past deadline"
+              icon={CalendarDays}
+              color="pink"
+              onClick={() => go("my-tasks")}
+            />
+            <Stat
+              title="My due soon"
+              value={d.myTaskSummary.dueToday + d.myTaskSummary.dueSoon}
+              detail={`${d.myTaskSummary.dueToday} due today`}
+              icon={Zap}
+              color="yellow"
+              onClick={() => go("my-tasks")}
+            />
+            <Stat
+              title="My blocked"
+              value={d.myTaskSummary.blocked}
+              detail="Unresolved dependencies / blockers"
+              icon={ShieldCheck}
+              color="pink"
+              onClick={() => go("my-tasks")}
+            />
+            <Stat
+              title="My completed"
+              value={d.myTaskSummary.completed}
+              detail="Completed tasks"
+              icon={CheckCircle2}
+              color="green"
+              onClick={() => go("my-tasks")}
+            />
+            <Stat
+              title="My important"
+              value={d.myTaskSummary.important}
+              detail={`${d.myTaskSummary.critical} critical priority`}
+              icon={TrendingUp}
+              color="blue"
+              onClick={() => go("my-tasks")}
+            />
+          </div>
+        </section>
+      )}
+      {d.taskWorkload && <TaskWorkloadAnalytics workload={d.taskWorkload} />}
     </>
   );
 }
@@ -613,17 +733,21 @@ export function PanelTitle({
   );
 }
 export function TaskPanel({
+  title = "Next on the agenda",
+  subtitle = "Small steps toward a big event.",
   tasks,
   go,
 }: {
+  title?: string;
+  subtitle?: string;
   tasks: any[];
   go: (s: string) => void;
 }) {
   return (
     <section className="panel">
       <PanelTitle
-        title="Next on the agenda"
-        subtitle="Small steps toward a big event."
+        title={title}
+        subtitle={subtitle}
         action="All tasks"
         onClick={() => go("tasks")}
       />
@@ -631,7 +755,16 @@ export function TaskPanel({
         <div className="agenda">
           {tasks.map((t) => (
             <button
-              className="agenda-row"
+              className={
+                "agenda-row " +
+                (t.isCriticalBlocked
+                  ? "task-row-critical-blocked"
+                  : t.isOverdue
+                    ? "task-row-overdue"
+                    : t.isCritical
+                      ? "task-row-critical"
+                      : "")
+              }
               onClick={() => go("tasks")}
               key={t.id}
             >
@@ -644,15 +777,27 @@ export function TaskPanel({
               </span>
               <span className="agenda-text">
                 <strong>{t.title}</strong>
+                <div className="badge-group" style={{ marginTop: 4 }}>
+                  <PriorityBadge priority={t.priority} />
+                  <DeadlineBadge
+                    classification={t.classification}
+                    dueLabel={t.dueLabel}
+                  />
+                  <BlockedIndicator
+                    isBlocked={t.isBlocked}
+                    isCriticalBlocked={t.isCriticalBlocked}
+                    unresolvedCount={t.unresolvedDependencyCount}
+                    reason={t.blockedReason}
+                  />
+                </div>
                 <small>
-                  {t.phase} <span>·</span> {t.ownerLabel || "Unassigned"}
+                  {t.departmentName || t.phase} <span>·</span>{" "}
+                  {t.assigneeName || t.ownerLabel || "Unassigned"}
                 </small>
               </span>
               <span className="agenda-date">
                 {shortDate(t.deadline)}
-                <small>
-                  {t.deadline && t.deadline < today() ? "Overdue" : t.status}
-                </small>
+                <small>{t.status}</small>
               </span>
             </button>
           ))}

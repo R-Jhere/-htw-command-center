@@ -1,5 +1,6 @@
 import { db } from "./db";
 import { parseWorkbook, type Snapshot } from "../../../scripts/import/parse";
+import { normalizeTaskPriority } from "../../../packages/shared/domain";
 const modelMap: Record<string, string> = {
   departments: "department",
   tasks: "task",
@@ -191,6 +192,9 @@ export async function commitImport(
         const item = await (tx as any)[modelMap[record.module]].create({
           data: {
             ...data,
+            ...(record.module === "tasks"
+              ? { priority: normalizeTaskPriority(data.priority) }
+              : {}),
             eventId: event.id,
             createdBy: options.actorId,
             source: {

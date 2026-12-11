@@ -1,5 +1,9 @@
 import type { Router } from "express";
 import { z } from "zod";
+import { syncSponsor, allRecords } from "./services";
+import { hash, token } from "./auth";
+import { dispatchInvitationDelivery } from "./mail";
+import { parseWorkbook } from "../../../scripts/import/parse";
 import {
   scope,
   scopes,
@@ -8,11 +12,8 @@ import {
   date,
   moneySchema,
   schemas,
+  computeTaskBlocking,
 } from "../../../packages/shared/domain";
-import { syncSponsor, allRecords } from "./services";
-import { hash, token } from "./auth";
-import { dispatchInvitationDelivery } from "./mail";
-import { parseWorkbook } from "../../../scripts/import/parse";
 import {
   previewImport,
   commitImport,
@@ -30,7 +31,9 @@ export function registerOperations(router: Router, c: any) {
     filter,
     models,
     includes,
+    relations,
     serial,
+    enrichTasksForEvent,
   } = c;
   const ensureVersion = (result: any) => {
     if (!result.count) fail("Record changed; refresh and retry", 409);
@@ -250,11 +253,12 @@ export function registerOperations(router: Router, c: any) {
   router.get(
     "/timeline",
     wrap(async (req: any, res: any) => {
+      const rows = await allRecords(db.task, {
+        where: filter(req, "tasks"),
+        include: includes.tasks,
+      });
       res.json({
-        items: await allRecords(db.task, {
-          where: filter(req, "tasks"),
-          include: includes.tasks,
-        }),
+        items: await enrichTasksForEvent(req, rows),
       });
     }),
   );
@@ -273,6 +277,14 @@ export function registerOperations(router: Router, c: any) {
             },
           },
         });
+        const remaining = await tx.taskDependency.findMany({
+          where: { taskId: task.id },
+          include: includes.tasks.dependencies.include,
+        });
+        const stillDepBlocked = computeTaskBlocking({
+          status: task.status,
+          dependencies: remaining,
+        }).isDependencyBlocked;
         await audit(
           tx,
           req,
@@ -280,7 +292,10 @@ export function registerOperations(router: Router, c: any) {
           "tasks",
           task.id,
           undefined,
-          { dependsOnId: req.params.dependsOnId },
+          {
+            dependsOnId: req.params.dependsOnId,
+            ...( !stillDepBlocked ? { domainEvents: ["task_unblocked"] } : {}),
+          },
         );
       });
       res.json({ ok: true });
@@ -317,10 +332,12 @@ export function registerOperations(router: Router, c: any) {
             : item.userId
               ? { assignedUserId: item.userId }
               : { id: "__none__" };
-        tasks = await db.task.findMany({
+        const rawTasks = await db.task.findMany({
           where: { AND: [filter(req, "tasks"), condition] },
+          include: includes.tasks,
           orderBy: { deadline: "asc" },
         });
+        tasks = await enrichTasksForEvent(req, rawTasks);
       }
       const activity = await db.auditLog.findMany({
         where: { eventId: req.eventId, module, recordId: item.id },

@@ -4,6 +4,7 @@ import { Dashboard } from "./features/Dashboard";
 import { Records } from "./features/Records";
 import { EventSettings, Timeline } from "./features/Settings";
 import { Reports } from "./features/Reports";
+import { MyTasks } from "./features/MyTasks";
 import { Profile, ProfileAvatar } from "./features/Profile";
 import { UserManagement } from "./features/Users";
 import { Imports } from "./features/Imports";
@@ -68,6 +69,7 @@ const navigation: {
     label: "WORKSPACE",
     items: [
       ["dashboard", "Overview", LayoutDashboard],
+      ["my-tasks", "My Tasks", CheckSquare],
       ["actions", "Action Center", Zap],
     ],
   },
@@ -193,7 +195,11 @@ function App() {
     ["dashboard", "actions", "profile"].includes(key) ||
     (key === "reports"
       ? canViewReports(access)
-      : scope(access, key === "timeline" ? "tasks" : key, "view"));
+      : scope(
+          access,
+          key === "timeline" || key === "my-tasks" ? "tasks" : key,
+          "view",
+        ));
   const notify = (text: string) => {
     setToast(text);
     void client.invalidateQueries({ queryKey: ["event"] });
@@ -344,6 +350,8 @@ function App() {
               actionOnly={page === "actions"}
               user={me.data.user}
             />
+          ) : page === "my-tasks" ? (
+            <MyTasks eventId={eventId} access={access} notify={notify} />
           ) : page === "settings" ? (
             <EventSettings
               eventId={eventId}

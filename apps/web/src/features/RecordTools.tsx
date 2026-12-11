@@ -2,7 +2,13 @@ import React, { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, apiAll, money } from "../lib/api";
 import { scope } from "../../../../packages/shared/domain";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+import {
+  Badge,
+  Empty,
+  ErrorBox,
+  Modal,
+  PriorityBadge,
+} from "../components/ui";
 import { FormModal, UploadModal, f, type Field } from "./Records";
 
 const linkableModules = [
@@ -171,6 +177,7 @@ export function RecordTools({
   access,
   notify,
   refresh,
+  onOpenTask,
 }: {
   module: string;
   item: any;
@@ -178,6 +185,7 @@ export function RecordTools({
   access: any;
   notify: (s: string) => void;
   refresh: () => void;
+  onOpenTask?: (taskId: string) => void;
 }) {
   const base = `/events/${eventId}`;
   const canEdit = !!scope(access, module, "edit");
@@ -377,9 +385,12 @@ export function RecordTools({
           {context.data?.tasks?.length ? (
             context.data.tasks.map((t: any) => (
               <div className="history-entry" key={t.id}>
-                <strong>{t.title}</strong> <Badge>{t.status}</Badge>
+                <strong>{t.title}</strong>{" "}
+                <PriorityBadge priority={t.priority} />{" "}
+                <Badge>{t.status}</Badge>
                 <small>
-                  {t.deadline || "No deadline"} · {t.ownerLabel || "Unassigned"}
+                  {t.deadline || "No deadline"} ·{" "}
+                  {t.assigneeName || t.ownerLabel || "Unassigned"}
                 </small>
               </div>
             ))
@@ -390,31 +401,56 @@ export function RecordTools({
       )}
       {item.dependencies?.length > 0 && (
         <section className="detail-section">
-          <h3>Dependencies</h3>
-          {item.dependencies.map((d: any) => (
-            <div className="history-entry" key={d.dependsOnId}>
-              <strong>
-                {d.dependsOn?.title || "Unavailable task"}
-              </strong>{" "}
-              {d.dependsOn?.status && <Badge>{d.dependsOn.status}</Badge>}{" "}
-              {d.dependsOn?.archived && <Badge>Archived</Badge>}
-              {d.dependsOn?.deadline && (
-                <small>Deadline: {d.dependsOn.deadline}</small>
-              )}
-              {canEditDeps && (
-                <button
-                  onClick={() =>
-                    mutate(
-                      `${base}/tasks/${item.id}/dependencies/${d.dependsOnId}`,
-                      "DELETE",
-                    )
-                  }
-                >
-                  Remove dependency
-                </button>
-              )}
-            </div>
-          ))}
+          <h3>
+            Dependencies{" "}
+            {item.unresolvedDependencyCount > 0 && (
+              <span className="muted">
+                ({item.unresolvedDependencyCount} unresolved)
+              </span>
+            )}
+          </h3>
+          {item.dependencies.map((d: any) => {
+            const dep = d.dependsOn;
+            const restricted = dep?.restricted || dep?.authorized === false;
+            return (
+              <div className="history-entry" key={d.dependsOnId}>
+                {restricted ? (
+                  <>
+                    <strong>Restricted prerequisite task</strong>{" "}
+                    <Badge>
+                      {dep?.isResolved ? "Completed" : "Unresolved"}
+                    </Badge>
+                    {dep?.archived && <Badge>Archived</Badge>}
+                  </>
+                ) : (
+                  <>
+                    <strong>{dep?.title || "Unavailable task"}</strong>{" "}
+                    {dep?.priority && <PriorityBadge priority={dep.priority} />}{" "}
+                    {dep?.status && <Badge>{dep.status}</Badge>}{" "}
+                    {dep?.archived && <Badge>Archived</Badge>}
+                    {dep?.deadline && <small>Deadline: {dep.deadline}</small>}
+                    {onOpenTask && dep?.id && !dep?.archived && (
+                      <button type="button" onClick={() => onOpenTask(dep.id)}>
+                        View prerequisite
+                      </button>
+                    )}
+                  </>
+                )}
+                {canEditDeps && (
+                  <button
+                    onClick={() =>
+                      mutate(
+                        `${base}/tasks/${item.id}/dependencies/${d.dependsOnId}`,
+                        "DELETE",
+                      )
+                    }
+                  >
+                    Remove dependency
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </section>
       )}
       {item.contacts?.length > 0 && (

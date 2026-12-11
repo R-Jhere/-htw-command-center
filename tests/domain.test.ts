@@ -13,6 +13,15 @@ import {
   schemas,
   csv,
   date,
+  taskPriorities,
+  normalizeTaskPriority,
+  classifyTaskDeadline,
+  computeTaskBlocking,
+  computeTaskImportance,
+  summarizeDepartmentWorkload,
+  summarizeOrganizerTasks,
+  compareTasks,
+  extractTaskDomainEvents,
   normalizeEmail,
   validateInstitutionalEmail,
   profileUpdateSchema,
@@ -758,5 +767,246 @@ describe("Transactional mail configuration & templates", () => {
       setMailTransportForTests(null);
       clearCapturedMail();
     }
+  });
+});
+
+describe("Task intelligence, deadlines, dependencies, and workload", () => {
+  it("validates task priorities and normalizes legacy values", () => {
+    expect(taskPriorities).toEqual(["Critical", "High", "Medium", "Low"]);
+    expect(normalizeTaskPriority(null)).toBe("Medium");
+    expect(normalizeTaskPriority("Urgent")).toBe("Critical");
+    expect(normalizeTaskPriority("High")).toBe("High");
+    expect(() =>
+      schemas.tasks.parse({
+        title: "Invalid prio",
+        phase: "Setup",
+        dateBasis: "Fixed",
+        status: "Not started",
+        priority: "Ultra",
+      }),
+    ).toThrow();
+    const ok = schemas.tasks.parse({
+      title: "Valid prio",
+      phase: "Setup",
+      dateBasis: "Fixed",
+      status: "Not started",
+      priority: "Critical",
+    });
+    expect(ok.priority).toBe("Critical");
+  });
+
+  it("classifies deadlines across timezones, date-only/timestamp values, and completed exclusions", () => {
+    const now = new Date("2026-12-11T20:00:00Z"); // 2026-12-12 01:30 in Asia/Kolkata, 2026-12-11 12:00 in America/Los_Angeles
+    expect(
+      classifyTaskDeadline(
+        { status: "In progress", deadline: "2026-12-11" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("Overdue");
+    expect(
+      classifyTaskDeadline(
+        { status: "In progress", deadline: "2026-12-11" },
+        { now, timeZone: "America/Los_Angeles" },
+      ).classification,
+    ).toBe("Due Today");
+    expect(
+      classifyTaskDeadline(
+        { status: "In progress", deadline: "2026-12-12" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("Due Today");
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: "2026-12-14" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("Due Soon");
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: "2026-12-20" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("On Track");
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: null },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("No Deadline");
+    // Full ISO timestamp deadlines
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: "2026-12-11T19:00:00Z" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).isOverdue,
+    ).toBe(true);
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: "2026-12-12T10:00:00Z" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("Due Today");
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: "2026-12-13T10:00:00Z" },
+        { now, timeZone: "Asia/Kolkata" },
+      ).classification,
+    ).toBe("Due Soon");
+    // Completed tasks are never overdue
+    const completedPast = classifyTaskDeadline(
+      { status: "Completed", deadline: "2020-01-01" },
+      { now, timeZone: "Asia/Kolkata" },
+    );
+    expect(completedPast.classification).toBe("Completed");
+    expect(completedPast.isOverdue).toBe(false);
+    // Invalid timezone falls back cleanly
+    expect(
+      classifyTaskDeadline(
+        { status: "Not started", deadline: "2026-12-12" },
+        { now, timeZone: "Not/A_Zone" },
+      ).classification,
+    ).toBe("Due Today");
+  });
+
+  it("computes blocked status from unfinished dependencies and highlights Critical + Blocked without mutating status", () => {
+    const blocked = computeTaskImportance({
+      status: "In progress",
+      priority: "Critical",
+      deadline: "2099-01-01",
+      dependencies: [
+        {
+          dependsOnId: "p1",
+          dependsOn: { id: "p1", title: "Venue approval", status: "Not started", archived: false },
+        },
+        {
+          dependsOnId: "p2",
+          dependsOn: { id: "p2", title: "Done item", status: "Completed", archived: false },
+        },
+        {
+          dependsOnId: "p3",
+          dependsOn: { id: "p3", title: "Archived item", status: "Not started", archived: true },
+        },
+      ],
+    });
+    expect(blocked.isDependencyBlocked).toBe(true);
+    expect(blocked.isBlocked).toBe(true);
+    expect(blocked.unresolvedDependencyCount).toBe(1);
+    expect(blocked.isCriticalBlocked).toBe(true);
+    expect(blocked.blockedReason).toContain("Venue approval");
+
+    const unblocked = computeTaskBlocking({
+      status: "Not started",
+      dependencies: [
+        {
+          dependsOnId: "p2",
+          dependsOn: { id: "p2", title: "Done item", status: "Completed", archived: false },
+        },
+      ],
+    });
+    expect(unblocked.isDependencyBlocked).toBe(false);
+    expect(unblocked.unresolvedDependencyCount).toBe(0);
+  });
+
+  it("aggregates unique department workload, organizer workload, sorting, and U3 domain events", () => {
+    const now = new Date("2026-12-11T10:00:00Z");
+    const tasks = [
+      {
+        id: "t1",
+        title: "A task",
+        departmentId: "d1",
+        assignedUserId: "u1",
+        priority: "Critical",
+        status: "In progress",
+        deadline: "2026-12-10",
+        dependencies: [],
+      },
+      {
+        id: "t1", // duplicate entry should not double-count
+        title: "A task",
+        departmentId: "d1",
+        assignedUserId: "u1",
+        priority: "Critical",
+        status: "In progress",
+        deadline: "2026-12-10",
+        dependencies: [],
+      },
+      {
+        id: "t2",
+        title: "B task",
+        departmentId: "d1",
+        assignedUserId: null,
+        priority: "Medium",
+        status: "Completed",
+        deadline: "2026-12-09",
+        dependencies: [],
+      },
+      {
+        id: "t3",
+        title: "C cancelled",
+        departmentId: "d1",
+        assignedUserId: null,
+        priority: "Low",
+        status: "Cancelled",
+        deadline: "2026-12-08",
+        dependencies: [],
+      },
+    ];
+    const summary = summarizeDepartmentWorkload(
+      tasks,
+      [{ id: "d1", name: "Technical" }],
+      { u1: "Maya" },
+      { now, timeZone: "Asia/Kolkata" },
+    );
+    expect(summary.departments[0]).toMatchObject({
+      totalTasks: 3,
+      completedTasks: 1,
+      inProgressTasks: 1,
+      overdueTasks: 1,
+      criticalTasks: 1,
+      assignedTasks: 1,
+      unassignedTasks: 2,
+      completionPercent: 50, // 1 completed out of 2 non-cancelled tasks
+    });
+    expect(summary.organizers).toHaveLength(1); // unassigned tasks not counted as organizer load
+    expect(summary.organizers[0]).toMatchObject({
+      userId: "u1",
+      name: "Maya",
+      openAssigned: 1,
+      overdueAssigned: 1,
+    });
+
+    const orgSummary = summarizeOrganizerTasks(tasks.slice(1), "u1", {
+      now,
+      timeZone: "Asia/Kolkata",
+    });
+    expect(orgSummary.all).toBe(1);
+    expect(orgSummary.overdue).toBe(1);
+
+    expect(compareTasks(tasks[0], tasks[2], "priority")).toBeLessThan(0);
+
+    expect(
+      extractTaskDomainEvents(
+        {
+          assignedUserId: null,
+          priority: "Medium",
+          deadline: "2026-12-20",
+          status: "Not started",
+          isDependencyBlocked: false,
+        },
+        {
+          assignedUserId: "u1",
+          priority: "Critical",
+          deadline: "2026-12-10",
+          status: "Completed",
+          isDependencyBlocked: false,
+        },
+      ),
+    ).toEqual([
+      "task_assigned",
+      "priority_changed",
+      "deadline_changed",
+      "status_changed",
+      "task_completed",
+    ]);
   });
 });

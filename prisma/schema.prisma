@@ -98,6 +98,7 @@ model Event {
   startDate              String
   endDate                String
   durationHours          Int              @default(24)
+  timezone               String           @default("Asia/Kolkata")
   status                 String           @default("Proposed")
   finalistTeams          Int              @default(50)
   teamSize               Int              @default(4)
@@ -187,7 +188,7 @@ model Task {
   offsetDays     Int?
   fixedDate      String?
   status         String           @default("Not started")
-  priority       String?
+  priority       String?          @default("Medium")
   nextAction     String?
   blocker        String?
   completedAt    DateTime?
@@ -201,6 +202,9 @@ model Task {
   updatedAt      DateTime         @updatedAt
 
   @@index([eventId, archived])
+  @@index([eventId, assignedUserId, archived])
+  @@index([eventId, departmentId, archived])
+  @@index([eventId, priority, archived])
 }
 
 model Sponsor {

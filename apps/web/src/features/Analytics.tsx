@@ -575,3 +575,228 @@ export function SponsorshipFinanceOverview({
     </div>
   );
 }
+
+export function DepartmentWorkloadChart({
+  departments,
+}: {
+  departments: Array<{
+    departmentId: string;
+    departmentName: string;
+    totalTasks: number;
+    completedTasks: number;
+    inProgressTasks: number;
+    overdueTasks: number;
+    blockedTasks: number;
+  }>;
+}) {
+  const data = departments.map((d) => ({
+    name: shorten(d.departmentName, 14),
+    fullName: d.departmentName,
+    Completed: d.completedTasks,
+    "In progress": d.inProgressTasks,
+    Overdue: d.overdueTasks,
+    Blocked: d.blockedTasks,
+  }));
+  return (
+    <ChartPanel
+      title="Department task workload"
+      subtitle="Unique tasks by status, overdue count, and blockers across permitted departments"
+      ariaLabel="Department task workload chart"
+      isEmpty={!departments.some((d) => d.totalTasks > 0)}
+      emptyTitle="No department task workload yet"
+      emptyDetail="Assign tasks to departments to track completion, overdue items, and blockers."
+    >
+      <BarChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 8 }}>
+        <CartesianGrid strokeDasharray="3 3" stroke="#e4e0d5" />
+        <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#171717" }} />
+        <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#171717" }} />
+        <Tooltip
+          contentStyle={tooltipStyle}
+          labelFormatter={(_, payload) =>
+            payload?.[0]?.payload?.fullName || ""
+          }
+        />
+        <Legend wrapperStyle={{ fontSize: "11px" }} />
+        <Bar dataKey="Completed" fill="#C7F36B" stroke="#171717" />
+        <Bar dataKey="In progress" fill="#A5C9FF" stroke="#171717" />
+        <Bar dataKey="Overdue" fill="#F9A8D4" stroke="#171717" />
+        <Bar dataKey="Blocked" fill="#FFCC4D" stroke="#171717" />
+      </BarChart>
+    </ChartPanel>
+  );
+}
+
+export function TaskWorkloadAnalytics({
+  workload,
+}: {
+  workload?: {
+    departments: Array<{
+      departmentId: string;
+      departmentName: string;
+      totalTasks: number;
+      completedTasks: number;
+      inProgressTasks: number;
+      overdueTasks: number;
+      blockedTasks: number;
+      criticalTasks: number;
+      assignedTasks: number;
+      unassignedTasks: number;
+      completionPercent: number;
+    }>;
+    unassignedDepartmentTasks: number;
+    organizers: Array<{
+      userId: string;
+      name: string;
+      totalAssigned: number;
+      openAssigned: number;
+      overdueAssigned: number;
+      blockedAssigned: number;
+      criticalAssigned: number;
+      completedAssigned: number;
+    }>;
+  };
+}) {
+  if (!workload?.departments?.length) return null;
+
+  return (
+    <section className="workload-section">
+      <div className="section-label">
+        <span>DEPARTMENT WORKLOAD ANALYTICS</span>
+        <span className="muted">
+          Unique tasks per department · Unassigned tasks tracked separately (
+          {workload.unassignedDepartmentTasks} without department)
+        </span>
+      </div>
+
+      <DepartmentWorkloadChart departments={workload.departments} />
+
+      <div className="two-col workload-tables">
+        <section className="panel">
+          <PanelTitle
+            title="Workload by department"
+            subtitle="Completion percentage excludes cancelled tasks; assigned vs unassigned shown clearly."
+          />
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Department</th>
+                  <th>Total</th>
+                  <th>Completed</th>
+                  <th>In progress</th>
+                  <th>Overdue</th>
+                  <th>Blocked</th>
+                  <th>Critical</th>
+                  <th>Assigned / Unassigned</th>
+                  <th>Completion</th>
+                </tr>
+              </thead>
+              <tbody>
+                {workload.departments.map((d) => (
+                  <tr key={d.departmentId}>
+                    <td className="primary-cell">{d.departmentName}</td>
+                    <td>{d.totalTasks}</td>
+                    <td>{d.completedTasks}</td>
+                    <td>{d.inProgressTasks}</td>
+                    <td>
+                      {d.overdueTasks > 0 ? (
+                        <span className="badge pink">{d.overdueTasks}</span>
+                      ) : (
+                        0
+                      )}
+                    </td>
+                    <td>
+                      {d.blockedTasks > 0 ? (
+                        <span className="badge yellow">{d.blockedTasks}</span>
+                      ) : (
+                        0
+                      )}
+                    </td>
+                    <td>
+                      {d.criticalTasks > 0 ? (
+                        <span className="badge priority-critical">
+                          {d.criticalTasks}
+                        </span>
+                      ) : (
+                        0
+                      )}
+                    </td>
+                    <td>
+                      {d.assignedTasks} /{" "}
+                      <span className="muted">{d.unassignedTasks}</span>
+                    </td>
+                    <td>
+                      <strong>{d.completionPercent}%</strong>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="panel">
+          <PanelTitle
+            title="Assigned organizer workload"
+            subtitle="Counts only directly assigned tasks inside your authorized scope."
+          />
+          {!workload.organizers?.length ? (
+            <Empty
+              title="No directly assigned tasks"
+              detail="Tasks with owner labels only appear here once linked to organizer user accounts."
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Organizer</th>
+                    <th>Open</th>
+                    <th>Overdue</th>
+                    <th>Blocked</th>
+                    <th>Critical</th>
+                    <th>Completed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {workload.organizers.map((o) => (
+                    <tr key={o.userId}>
+                      <td className="primary-cell">{o.name}</td>
+                      <td>{o.openAssigned}</td>
+                      <td>
+                        {o.overdueAssigned > 0 ? (
+                          <span className="badge pink">{o.overdueAssigned}</span>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {o.blockedAssigned > 0 ? (
+                          <span className="badge yellow">
+                            {o.blockedAssigned}
+                          </span>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {o.criticalAssigned > 0 ? (
+                          <span className="badge priority-critical">
+                            {o.criticalAssigned}
+                          </span>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>{o.completedAssigned}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
+    </section>
+  );
+}

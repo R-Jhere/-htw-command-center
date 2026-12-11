@@ -1296,8 +1296,8 @@ describe.skipIf(!enabled)(
       expect(meRes.body.memberships[0].departments[0].id).toBe(departmentId);
 
       // Update profile with mixed-case institutional email + optional phone.
-      const instOne = `student.a.${organizer.id.slice(0, 6)}@gehu.ac.in`;
-      const instTwo = `student.b.${organizer.id.slice(0, 6)}@gehu.ac.in`;
+      const instOne = `student.a.${randomUUID().slice(0, 8)}@gehu.ac.in`;
+      const instTwo = `student.b.${randomUUID().slice(0, 8)}@gehu.ac.in`;
       const updateRes = await orgAgent
         .patch("/api/v1/profile")
         .set("Origin", origin)
@@ -1962,6 +1962,246 @@ describe.skipIf(!enabled)(
       // Existing non-institutional Admin regression: admin can still log in cleanly without institutional email.
       expect((await admin.get("/api/v1/auth/me")).status).toBe(200);
       clearCapturedMail();
+    });
+
+    it("supports task priorities, My Tasks authorization, dependency redaction, combined filters, workload analytics, and optimistic concurrency", async () => {
+      const volEmail = `u2vol-${randomUUID().slice(0, 8)}@example.invalid`;
+      const volHash = await bcrypt.hash(password, 4);
+      const volUser = await db.user.create({
+        data: {
+          name: "U2 Volunteer",
+          email: volEmail,
+          passwordHash: volHash,
+          memberships: {
+            create: { eventId, roles: ["Volunteer"], departmentIds: [] },
+          },
+        },
+      });
+      const volAg = request.agent(app);
+      const volLogin = await volAg
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: volEmail, password });
+      expect(volLogin.status).toBe(200);
+      const volCsrf = volLogin.body.csrfToken;
+
+      // Also create a second isolated event that none of our test actors should access blindly.
+      const otherEvent = await db.event.create({
+        data: {
+          name: "Isolated Other Event",
+          startDate: "2027-03-01",
+          endDate: "2027-03-03",
+        },
+      });
+      const otherEventTask = await db.task.create({
+        data: {
+          eventId: otherEvent.id,
+          title: "Cross-event secret task",
+          assignedUserId: volUser.id,
+          status: "Not started",
+          priority: "Critical",
+        },
+      });
+
+      // Create overdue Critical task assigned to volUser inside lead's department + unfinished restricted prerequisite in otherDepartmentId.
+      const restrictedPrereq = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "Secret Finance Prerequisite",
+          phase: "Finance",
+          departmentId: otherDepartmentId,
+          status: "In progress",
+          priority: "High",
+          dateBasis: "Fixed",
+          fixedDate: "2020-01-01",
+        });
+      // Phase enum check: Finance isn't a phase enum; use "Setup" cleanly.
+      expect(restrictedPrereq.status).toBe(400);
+
+      const prereqRes = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "Restricted Prerequisite Task",
+          phase: "Setup",
+          departmentId: otherDepartmentId,
+          status: "In progress",
+          priority: "High",
+          dateBasis: "Fixed",
+          fixedDate: "2020-01-05",
+        });
+      expect(prereqRes.status).toBe(201);
+      const prereqId = prereqRes.body.id;
+
+      const myCritRes = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "Critical Blocked Volunteer Task",
+          phase: "Readiness",
+          departmentId,
+          assignedUserId: volUser.id,
+          status: "Not started",
+          priority: "Critical",
+          dateBasis: "Fixed",
+          fixedDate: "2020-01-02",
+        });
+      expect(myCritRes.status).toBe(201);
+      expect(myCritRes.body.priority).toBe("Critical");
+
+      // Invalid priority rejected by schema.
+      expect(
+        (
+          await admin
+            .post(base() + "/tasks")
+            .set("Origin", origin)
+            .set("X-CSRF-Token", adminCsrf)
+            .send({
+              title: "Bad priority",
+              phase: "Setup",
+              status: "Not started",
+              priority: "SuperUrgent",
+              dateBasis: "Fixed",
+            })
+        ).status,
+      ).toBe(400);
+
+      // Attach unfinished prerequisite (keeps status = "Not started", sets isBlocked + isCriticalBlocked).
+      const depAdd = await admin
+        .post(base() + `/tasks/${myCritRes.body.id}/dependencies`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ dependsOnId: prereqId });
+      expect(depAdd.status).toBe(200);
+
+      // Volunteer reads My Tasks: sees own Critical+Blocked task, never sees otherEventTask, AND dependency title is redacted!
+      const volMine = await volAg.get(
+        base() + "/tasks?mine=true&priority=Critical&overdue=true&blocked=true&sortBy=priority",
+      );
+      expect(volMine.status).toBe(200);
+      expect(volMine.body.items).toHaveLength(1);
+      const volTask = volMine.body.items[0];
+      expect(volTask.id).toBe(myCritRes.body.id);
+      expect(volTask.status).toBe("Not started"); // Status never auto-changed
+      expect(volTask.isBlocked).toBe(true);
+      expect(volTask.isCriticalBlocked).toBe(true);
+      expect(volTask.unresolvedDependencyCount).toBe(1);
+      expect(volTask.dependencies[0].dependsOn.title).toBeNull();
+      expect(volTask.dependencies[0].dependsOn.restricted).toBe(true);
+      expect(volTask.blockedReason).not.toContain("Restricted Prerequisite Task");
+      expect(
+        JSON.stringify(volMine.body.items),
+      ).not.toContain(otherEventTask.title);
+
+      // Cross-event access blocked.
+      expect(
+        (await volAg.get(`/api/v1/events/${otherEvent.id}/tasks?mine=true`))
+          .status,
+      ).toBe(403);
+
+      // Volunteer cannot escalate permissions or change priority on their task.
+      expect(
+        (
+          await volAg
+            .patch(base() + `/tasks/${volTask.id}`)
+            .set("Origin", origin)
+            .set("X-CSRF-Token", volCsrf)
+            .send({ version: volTask.version, priority: "Low" })
+        ).status,
+      ).toBe(403);
+
+      // Volunteer CAN update task progress cleanly without hitting priority validation errors, and stale version still 409s.
+      const volProgressOk = await volAg
+        .patch(base() + `/tasks/${volTask.id}`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", volCsrf)
+        .send({ version: volTask.version, status: "In progress" });
+      expect(volProgressOk.status).toBe(200);
+      expect(volProgressOk.body.status).toBe("In progress");
+      expect(
+        (
+          await volAg
+            .patch(base() + `/tasks/${volTask.id}`)
+            .set("Origin", origin)
+            .set("X-CSRF-Token", volCsrf)
+            .send({ version: volTask.version, status: "Completed" })
+        ).status,
+      ).toBe(409);
+
+      // Super Admin sees full prerequisite title and updates priority -> Low -> generates U3 audit domainEvents!
+      const adminView = await admin.get(base() + `/tasks/${volTask.id}`);
+      expect(adminView.status).toBe(200);
+      expect(adminView.body.dependencies[0].dependsOn.title).toBe(
+        "Restricted Prerequisite Task",
+      );
+      const adminPriorityPatch = await admin
+        .patch(base() + `/tasks/${volTask.id}`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({ version: adminView.body.version, priority: "Low" });
+      expect(adminPriorityPatch.status).toBe(200);
+      expect(adminPriorityPatch.body.priority).toBe("Low");
+
+      const taskAudit = await admin.get(base() + `/activity?module=tasks&q=${volTask.id}`);
+      expect(taskAudit.status).toBe(200);
+      expect(
+        taskAudit.body.items.some((a: any) =>
+          Array.isArray(a.after?.domainEvents) &&
+          a.after.domainEvents.includes("priority_changed"),
+        ),
+      ).toBe(true);
+
+      // Completed task exclusion & personalized dashboard + department-scoped workload metrics.
+      const compTask = await admin
+        .post(base() + "/tasks")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .send({
+          title: "Completed Historical Task",
+          phase: "Closeout",
+          departmentId,
+          assignedUserId: volUser.id,
+          status: "Completed",
+          priority: "High",
+          dateBasis: "Fixed",
+          fixedDate: "2020-01-01",
+        });
+      expect(compTask.status).toBe(201);
+      expect(compTask.body.isOverdue).toBe(false);
+
+      const volDash = await volAg.get(base() + "/dashboard");
+      expect(volDash.status).toBe(200);
+      expect(volDash.body.myTaskSummary).toMatchObject({
+        open: 1,
+        overdue: 1,
+        blocked: 1,
+        completed: 1,
+      });
+      expect(volDash.body.budget).toBeUndefined();
+      expect(volDash.body.taskWorkload).toBeUndefined();
+
+      const leadDash = await lead.get(base() + "/dashboard");
+      expect(leadDash.status).toBe(200);
+      expect(leadDash.body.taskWorkload.departments).toHaveLength(1);
+      expect(leadDash.body.taskWorkload.departments[0].departmentId).toBe(
+        departmentId,
+      );
+      expect(leadDash.body.budget).toBeUndefined();
+
+      // Combined pagination + export CSV contains priority & classification.
+      const paged = await admin.get(base() + "/tasks?page=1&limit=1&sortBy=deadline");
+      expect(paged.status).toBe(200);
+      expect(paged.body.items).toHaveLength(1);
+      expect(paged.body.total).toBeGreaterThanOrEqual(3);
+
+      const csvRes = await admin.get(base() + "/tasks/export");
+      expect(csvRes.status).toBe(200);
+      expect(csvRes.text).toContain('"priority","status"');
+      expect(csvRes.text).toContain("Critical Blocked Volunteer Task");
     });
 
     it("supports shared campus-NAT logins while rate-limiting single-account brute force, distributed spraying, and invalid invitations", async () => {

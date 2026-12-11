@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
-import { AlertTriangle, FolderOpen, X } from "lucide-react";
+import { AlertTriangle, Clock, FolderOpen, Lock, X } from "lucide-react";
+import { normalizeTaskPriority } from "../../../../packages/shared/domain";
 
 export function Badge({ children }: { children: React.ReactNode }) {
   const value = String(children);
@@ -7,20 +8,106 @@ export function Badge({ children }: { children: React.ReactNode }) {
     <span
       className={
         "badge " +
-        (/Completed|Approved|Active|Received|Briefed|Confirmed|Accepted|Imported|Allowed|Valid|Verified|^add$/.test(
+        (/Completed|Approved|Active|Received|Briefed|Confirmed|Accepted|Imported|Allowed|Valid|Verified|On Track|^add$/.test(
           value,
         )
           ? "green"
-          : /Pending|progress|Started|Submitted|Updated|Unverified/.test(value)
+          : /Pending|progress|Started|Submitted|Updated|Unverified|Due Today/.test(
+                value,
+              )
             ? "yellow"
-            : /Blocked|Rejected|Overdue|Suspended|Revoked|Expired|Rolled back|Conflict|conflict|Archived/.test(
+            : /Blocked|Rejected|Overdue|Suspended|Revoked|Expired|Rolled back|Conflict|conflict|Archived|Critical/.test(
                   value,
                 )
               ? "pink"
-              : "neutral")
+              : /Due Soon/.test(value)
+                ? "blue"
+                : "neutral")
       }
     >
       {children}
+    </span>
+  );
+}
+
+export function PriorityBadge({ priority }: { priority?: string | null }) {
+  const level = normalizeTaskPriority(priority);
+  const cls =
+    level === "Critical"
+      ? "priority-critical"
+      : level === "High"
+        ? "priority-high"
+        : level === "Medium"
+          ? "priority-medium"
+          : "priority-low";
+  return (
+    <span className={`badge ${cls}`} aria-label={`Priority ${level}`}>
+      {level}
+    </span>
+  );
+}
+
+export function DeadlineBadge({
+  classification,
+  dueLabel,
+}: {
+  classification?: string;
+  dueLabel?: string;
+}) {
+  if (!classification) return null;
+  const cls =
+    classification === "Overdue"
+      ? "pink"
+      : classification === "Due Today"
+        ? "yellow"
+        : classification === "Due Soon"
+          ? "blue"
+          : classification === "Completed" || classification === "On Track"
+            ? "green"
+            : "neutral";
+  return (
+    <span
+      className={`badge ${cls}`}
+      aria-label={`Deadline status ${classification}`}
+    >
+      <Clock size={11} aria-hidden="true" />
+      <span>{dueLabel || classification}</span>
+    </span>
+  );
+}
+
+export function BlockedIndicator({
+  isBlocked,
+  isCriticalBlocked,
+  unresolvedCount,
+  reason,
+}: {
+  isBlocked?: boolean;
+  isCriticalBlocked?: boolean;
+  unresolvedCount?: number;
+  reason?: string | null;
+}) {
+  if (!isBlocked) return null;
+  return (
+    <span
+      className={
+        "badge " + (isCriticalBlocked ? "critical-blocked-badge" : "pink")
+      }
+      title={reason || undefined}
+      aria-label={isCriticalBlocked ? "Critical and blocked task" : "Blocked task"}
+    >
+      {isCriticalBlocked ? (
+        <AlertTriangle size={12} aria-hidden="true" />
+      ) : (
+        <Lock size={11} aria-hidden="true" />
+      )}
+      <span>
+        {isCriticalBlocked
+          ? "Critical · Blocked"
+          : unresolvedCount
+            ? `Blocked (${unresolvedCount})`
+            : "Blocked"}
+      </span>
     </span>
   );
 }

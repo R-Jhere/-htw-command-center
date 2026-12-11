@@ -2843,3 +2843,137 @@ th {
   align-items: flex-start;
   gap: 4px;
 }
+.badge.priority-critical {
+  background: #ff4d6d;
+  color: #171717;
+  font-weight: 800;
+}
+.badge.priority-high {
+  background: #ffb347;
+  color: #171717;
+  font-weight: 750;
+}
+.badge.priority-medium {
+  background: var(--blue);
+  color: #171717;
+}
+.badge.priority-low {
+  background: #ece8dc;
+  color: #55564c;
+}
+.badge.blue {
+  background: var(--blue);
+  color: #171717;
+}
+.badge.green {
+  background: var(--lime);
+  color: #171717;
+}
+.badge.critical-blocked-badge {
+  background: #171717;
+  color: #ff4d6d;
+  border-color: #171717;
+  font-weight: 800;
+}
+.critical-blocked-alert {
+  background: #ffe3e8;
+  border: 2px solid #171717;
+  color: #171717;
+  font-weight: 600;
+  margin-bottom: 14px;
+}
+.task-extra-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px 14px;
+}
+.task-extra-filters .tabs.inset {
+  margin: 0;
+  padding: 0;
+}
+.task-date-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.task-date-range label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  margin: 0;
+}
+.task-date-range input {
+  min-width: 132px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.task-title-cell,
+.task-deadline-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+}
+.task-critical-blocked,
+.task-row-critical-blocked {
+  box-shadow: inset 4px 0 0 #ff4d6d;
+}
+.task-critical,
+.task-row-critical {
+  box-shadow: inset 4px 0 0 #ff4d6d;
+}
+.task-overdue,
+.task-row-overdue {
+  box-shadow: inset 4px 0 0 #f9a8d4;
+}
+.task-blocked {
+  box-shadow: inset 4px 0 0 #ffcc4d;
+}
+.kanban-card {
+  gap: 6px;
+}
+.kanban-card .badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.my-task-tabs {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.my-stats-grid {
+  margin-bottom: 22px;
+}
+.stat-card.green {
+  background: #e6f9b8;
+}
+.workload-section {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.workload-tables {
+  align-items: start;
+}
+.toolbar-buttons button.selected {
+  background: var(--yellow);
+  box-shadow: 2px 2px 0 var(--ink);
+}
+@media (max-width: 720px) {
+  .task-extra-filters {
+    padding: 0 14px 12px;
+  }
+  .task-date-range {
+    width: 100%;
+  }
+  .task-date-range label {
+    flex: 1;
+    min-width: 120px;
+  }
+}

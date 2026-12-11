@@ -52,6 +52,17 @@ import {
   csv,
   roles,
   date,
+  taskPriorities,
+  normalizeTaskPriority,
+  resolveTimeZone,
+  classifyTaskDeadline,
+  computeTaskBlocking,
+  computeTaskImportance,
+  summarizeDepartmentWorkload,
+  summarizeOrganizerTasks,
+  compareTasks,
+  extractTaskDomainEvents,
+  deadlineClassifications,
   validateInstitutionalEmail,
   normalizeEmail,
   profileUpdateSchema,
@@ -1112,6 +1123,7 @@ const includes: Record<string, any> = {
   },
   tasks: {
     comments: true,
+    department: { select: { id: true, name: true } },
     dependencies: {
       include: {
         dependsOn: {
@@ -1119,8 +1131,12 @@ const includes: Record<string, any> = {
             id: true,
             title: true,
             status: true,
+            priority: true,
             deadline: true,
             archived: true,
+            departmentId: true,
+            assignedUserId: true,
+            createdBy: true,
           },
         },
       },
@@ -1197,6 +1213,105 @@ async function record(
   });
   if (!item) fail("Record not found or inaccessible", 404);
   return item;
+}
+function canViewTaskRecord(req: AuthRequest, t: any): boolean {
+  if (!t || t.archived) return false;
+  const allowed = scopes(req.access!, "tasks", "view");
+  if (allowed.includes("all")) return true;
+  for (const s of allowed) {
+    if (
+      s === "department" &&
+      t.departmentId &&
+      req.access!.departmentIds.includes(t.departmentId)
+    )
+      return true;
+    if (s === "assigned" && t.assignedUserId === req.user!.id) return true;
+    if (s === "own" && t.createdBy === req.user!.id) return true;
+  }
+  return false;
+}
+function hydrateTaskRecord(
+  req: AuthRequest,
+  task: any,
+  timeZone: string,
+  userNames?: Map<string, string>,
+) {
+  const sanitizedDeps = (task.dependencies || []).map((edge: any) => {
+    const dep = edge.dependsOn;
+    const isPermitted = dep && canViewTaskRecord(req, dep);
+    const isResolved =
+      !dep ||
+      dep.archived ||
+      dep.status === "Completed" ||
+      dep.status === "Cancelled";
+    if (!isPermitted) {
+      return {
+        id: edge.id,
+        taskId: edge.taskId,
+        dependsOnId: edge.dependsOnId,
+        dependsOn: {
+          id: edge.dependsOnId,
+          title: null,
+          status: dep?.archived ? "Archived" : null,
+          priority: null,
+          deadline: null,
+          archived: Boolean(dep?.archived),
+          authorized: false,
+          restricted: true,
+          isResolved,
+        },
+      };
+    }
+    return {
+      ...edge,
+      dependsOn: {
+        id: dep.id,
+        title: dep.title,
+        status: dep.status,
+        priority: normalizeTaskPriority(dep.priority),
+        deadline: dep.deadline,
+        archived: false,
+        authorized: true,
+        restricted: false,
+        isResolved,
+      },
+    };
+  });
+  const redactedTask = { ...task, dependencies: sanitizedDeps };
+  const importance = computeTaskImportance(redactedTask, { timeZone });
+  return {
+    ...redactedTask,
+    departmentName: task.department?.name || null,
+    assigneeName: task.assignedUserId
+      ? userNames?.get(task.assignedUserId) || null
+      : null,
+    ...importance,
+  };
+}
+async function enrichTasksForEvent(
+  req: AuthRequest,
+  tasks: any[],
+  tx: any = db,
+  knownEvent?: { timezone?: string | null },
+) {
+  if (!tasks.length) return [];
+  const [eventRow, memberships] = await Promise.all([
+    knownEvent
+      ? Promise.resolve(knownEvent)
+      : tx.event.findUnique({
+          where: { id: req.eventId },
+          select: { timezone: true },
+        }),
+    tx.membership.findMany({
+      where: { eventId: req.eventId },
+      select: { userId: true, user: { select: { name: true } } },
+    }),
+  ]);
+  const tz = resolveTimeZone(eventRow?.timezone);
+  const userNames = new Map<string, string>(
+    memberships.map((m: any) => [m.userId, m.user.name]),
+  );
+  return tasks.map((t) => hydrateTaskRecord(req, t, tz, userNames));
 }
 async function relations(req: AuthRequest, module: string, data: any, tx: any) {
   if (data.departmentId) {
@@ -1298,7 +1413,30 @@ router.get(
         });
         result[module] = rows.map((r: any) => sanitizeRecord(req, module, r));
       }
-    if (result.tasks) result.taskProgress = progress(result.tasks);
+    if (result.tasks) {
+      result.tasks = await enrichTasksForEvent(req, result.tasks, db, event);
+      result.taskProgress = progress(result.tasks);
+      result.myTaskSummary = summarizeOrganizerTasks(
+        result.tasks,
+        req.user!.id,
+        { timeZone: event.timezone },
+      );
+      if (result.departments) {
+        const members = await db.membership.findMany({
+          where: { eventId: req.eventId },
+          select: { userId: true, user: { select: { name: true } } },
+        });
+        const userNames = new Map<string, string>(
+          members.map((m) => [m.userId, m.user.name]),
+        );
+        result.taskWorkload = summarizeDepartmentWorkload(
+          result.tasks,
+          result.departments,
+          userNames,
+          { timeZone: event.timezone },
+        );
+      }
+    }
     if (
       ["budget", "expenses", "sponsors", "funding"].some((m) =>
         scope(req.access!, m, "view"),
@@ -1938,7 +2076,11 @@ router.post(
         const edge = await tx.taskDependency.create({
           data: { taskId: task.id, dependsOnId },
         });
-        await audit(tx, req, "dependency", "tasks", task.id, undefined, edge);
+        const wasDepBlocked = computeTaskBlocking(task).isDependencyBlocked;
+        await audit(tx, req, "dependency", "tasks", task.id, undefined, {
+          ...edge,
+          domainEvents: wasDepBlocked ? [] : ["task_blocked"],
+        });
         return edge;
       }),
     );
@@ -2300,26 +2442,32 @@ router.get(
           projectedPaise: r.required * r.ratePaise,
           ...inventoryTotals(r),
         }));
-      else if (kind === "task-progress" || kind === "overdue-tasks")
+      else if (kind === "task-progress" || kind === "overdue-tasks") {
+        const eventRow = await db.event.findUnique({
+          where: { id: req.eventId },
+          select: { timezone: true },
+        });
         rows = records
-          .filter(
-            (r: any) =>
-              kind !== "overdue-tasks" ||
-              (r.deadline &&
-                r.deadline <
-                  new Intl.DateTimeFormat("en-CA", {
-                    timeZone: "Asia/Kolkata",
-                  }).format(new Date()) &&
-                !["Completed", "Cancelled"].includes(r.status)),
-          )
-          .map((r: any) => ({
-            task: r.title,
-            phase: r.phase,
-            owner: r.ownerLabel,
-            status: r.status,
-            deadline: r.deadline,
-            blocker: r.blocker,
-          }));
+          .map((r: any) => {
+            const info = computeTaskImportance(r, {
+              timeZone: eventRow?.timezone,
+            });
+            return {
+              task: r.title,
+              phase: r.phase,
+              priority: info.priority,
+              owner: r.ownerLabel,
+              status: r.status,
+              deadline: r.deadline,
+              deadlineStatus: info.classification,
+              blocked: info.isBlocked ? info.blockedReason || "Yes" : "No",
+              blocker: r.blocker,
+              _isOverdue: info.isOverdue,
+            };
+          })
+          .filter((r: any) => kind !== "overdue-tasks" || r._isOverdue)
+          .map(({ _isOverdue, ...rest }: any) => rest);
+      }
       else
         rows = records.map(
           ({ source, eventId, version, archived, decisions, ...r }: any) => r,
@@ -2346,6 +2494,7 @@ registerOperations(router, {
   includes,
   relations,
   serial,
+  enrichTasksForEvent,
 });
 for (const [module, model] of Object.entries(models)) {
   router.get(
@@ -2390,6 +2539,126 @@ for (const [module, model] of Object.entries(models)) {
           ? "description"
           : "name";
       if (q) where[title] = { contains: q, mode: "insensitive" };
+
+      if (module === "tasks") {
+        const priorityFilter = z
+          .enum(taskPriorities)
+          .optional()
+          .parse(req.query.priority || undefined);
+        const assignedFilter = z
+          .string()
+          .max(100)
+          .optional()
+          .parse(req.query.assignedUserId || undefined);
+        const dueClassFilter = z
+          .enum(deadlineClassifications)
+          .optional()
+          .parse(req.query.dueClass || undefined);
+        const blockedFilter = z
+          .enum(["true", "false"])
+          .optional()
+          .parse(req.query.blocked || undefined);
+        const overdueFilter = z
+          .enum(["true", "false"])
+          .optional()
+          .parse(req.query.overdue || undefined);
+        const importantFilter = z
+          .enum(["true"])
+          .optional()
+          .parse(req.query.important || undefined);
+        const dueFrom = req.query.dueFrom
+          ? date.parse(String(req.query.dueFrom))
+          : undefined;
+        const dueTo = req.query.dueTo
+          ? date.parse(String(req.query.dueTo))
+          : undefined;
+        const sortBy = z
+          .enum(["default", "priority", "deadline", "updated", "title"])
+          .default("default")
+          .parse(req.query.sortBy);
+
+        if (assignedFilter) {
+          where.AND = [
+            ...(where.AND || []),
+            assignedFilter === "unassigned"
+              ? { assignedUserId: null }
+              : { assignedUserId: assignedFilter },
+          ];
+        }
+
+        const needsComputed = Boolean(
+          priorityFilter ||
+            dueClassFilter ||
+            blockedFilter ||
+            overdueFilter ||
+            importantFilter ||
+            dueFrom ||
+            dueTo ||
+            sortBy !== "default",
+        );
+
+        if (!needsComputed) {
+          const [rawTasks, total] = await Promise.all([
+            db.task.findMany({
+              where,
+              include: includes.tasks,
+              orderBy: { createdAt: "asc" },
+              skip: (page - 1) * limit,
+              take: limit,
+            }),
+            db.task.count({ where }),
+          ]);
+          const enriched = await enrichTasksForEvent(req, rawTasks);
+          return res.json({ items: enriched, total, page, limit });
+        }
+
+        const eventRow = await db.event.findUnique({
+          where: { id: req.eventId },
+          select: { timezone: true },
+        });
+        const allMatching = await db.task.findMany({
+          where,
+          include: includes.tasks,
+          orderBy: { createdAt: "asc" },
+          take: 2000,
+        });
+        let enriched = await enrichTasksForEvent(req, allMatching, db, eventRow || undefined);
+        if (priorityFilter) {
+          enriched = enriched.filter((t) => t.priority === priorityFilter);
+        }
+        if (dueClassFilter) {
+          enriched = enriched.filter((t) => t.classification === dueClassFilter);
+        }
+        if (blockedFilter) {
+          const want = blockedFilter === "true";
+          enriched = enriched.filter((t) => t.isBlocked === want);
+        }
+        if (overdueFilter) {
+          const want = overdueFilter === "true";
+          enriched = enriched.filter((t) => t.isOverdue === want);
+        }
+        if (importantFilter === "true") {
+          enriched = enriched.filter((t) => t.isImportant);
+        }
+        if (dueFrom || dueTo) {
+          enriched = enriched.filter((t) => {
+            if (!t.deadline) return false;
+            const dStr = t.deadline.slice(0, 10);
+            if (dueFrom && dStr < dueFrom) return false;
+            if (dueTo && dStr > dueTo) return false;
+            return true;
+          });
+        }
+        if (sortBy !== "default") {
+          enriched = [...enriched].sort((a, b) =>
+            compareTasks(a, b, sortBy, { timeZone: eventRow?.timezone }),
+          );
+        }
+        const total = enriched.length;
+        const paged = enriched.slice((page - 1) * limit, page * limit);
+        return res.json({ items: paged, total, page, limit });
+      }
+
       const [items, total] = await Promise.all([
         (db as any)[model].findMany({
           where,
@@ -2461,6 +2730,36 @@ for (const [module, model] of Object.entries(models)) {
     "/" + module + "/export",
     wrap(async (req, res) => {
       const where = filter(req, module, "export");
+      if (module === "tasks") {
+        const items = await allRecords(db.task, {
+          where,
+          include: includes.tasks,
+        });
+        const enriched = await enrichTasksForEvent(req, items);
+        return res
+          .type("text/csv")
+          .attachment("tasks.csv")
+          .send(
+            csv(
+              enriched.map((t: any) => ({
+                id: t.id,
+                title: t.title,
+                phase: t.phase,
+                priority: t.priority,
+                status: t.status,
+                department: t.departmentName || "",
+                assignee: t.assigneeName || t.ownerLabel || "",
+                deadline: t.deadline || "",
+                deadlineStatus: t.classification,
+                blocked: t.isBlocked ? "Yes" : "No",
+                unresolvedDependencies: t.unresolvedDependencyCount,
+                blockedReason: t.blockedReason || "",
+                blocker: t.blocker || "",
+                nextAction: t.nextAction || "",
+              })),
+            ),
+          );
+      }
       const items = await allRecords((db as any)[model], { where });
       res
         .type("text/csv")
@@ -2502,11 +2801,13 @@ for (const [module, model] of Object.entries(models)) {
             !data.departmentId
           )
             fail("An assigned department is required");
-          if (module === "tasks")
+          if (module === "tasks") {
+            data.priority = normalizeTaskPriority(data.priority);
             data.deadline = deadline(
               data,
               await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
             );
+          }
           if (module === "tasks" && data.status === "Completed")
             data.completedAt = new Date();
           if (module === "expenses") {
@@ -2515,6 +2816,7 @@ for (const [module, model] of Object.entries(models)) {
           }
           const item = await (tx as any)[model].create({
             data: { ...data, eventId: req.eventId, createdBy: req.user!.id },
+            ...(module === "tasks" ? { include: includes.tasks } : {}),
           });
           if (access === "department" && module === "volunteers") {
             const departmentId = z.string().parse(req.body.departmentId);
@@ -2526,8 +2828,15 @@ for (const [module, model] of Object.entries(models)) {
           }
           if (["prizes", "inventory"].includes(module))
             await syncPlanningBudget(tx, req.eventId!);
-          await audit(tx, req, "created", module, item.id, undefined, item);
-          return item;
+          const domainEvents =
+            module === "tasks" ? extractTaskDomainEvents(null, item) : undefined;
+          await audit(tx, req, "created", module, item.id, undefined, {
+            ...item,
+            ...(domainEvents?.length ? { domainEvents } : {}),
+          });
+          return module === "tasks"
+            ? (await enrichTasksForEvent(req, [item], tx))[0]
+            : item;
         }),
       );
     }),
@@ -2605,6 +2914,9 @@ for (const [module, model] of Object.entries(models)) {
             data.decisionDate = null;
           }
           if (module === "tasks") {
+            if ("priority" in data) {
+              data.priority = normalizeTaskPriority(data.priority);
+            }
             data.deadline = deadline(
               { ...before, ...data },
               await tx.event.findUniqueOrThrow({ where: { id: req.eventId } }),
@@ -2621,9 +2933,23 @@ for (const [module, model] of Object.entries(models)) {
             fail("Record changed. Refresh and try again.", 409);
           const after = await tx[model].findUnique({
             where: { id: before.id },
+            ...(module === "tasks" ? { include: includes.tasks } : {}),
           });
           if (["prizes", "inventory"].includes(module))
             await syncPlanningBudget(tx, req.eventId!);
+          if (module === "tasks") {
+            const beforeDepBlocked =
+              computeTaskBlocking(before).isDependencyBlocked;
+            const domainEvents = extractTaskDomainEvents(
+              { ...before, isDependencyBlocked: beforeDepBlocked },
+              { ...after, isDependencyBlocked: beforeDepBlocked },
+            );
+            await audit(tx, req, "updated", module, before.id, before, {
+              ...after,
+              ...(domainEvents.length ? { domainEvents } : {}),
+            });
+            return (await enrichTasksForEvent(req, [after], tx))[0];
+          }
           await audit(tx, req, "updated", module, before.id, before, after);
           return after;
         }),
@@ -2674,6 +3000,14 @@ for (const [module, model] of Object.entries(models)) {
     }),
   );
 }
+router.get(
+  "/tasks/:id",
+  wrap(async (req, res) => {
+    const task = await record(req, "tasks", String(req.params.id), "view");
+    const enriched = await enrichTasksForEvent(req, [task]);
+    res.json(enriched[0]);
+  }),
+);
 app.use("/api", (req, res) =>
   res.status(404).json({ error: "Endpoint not found" }),
 );

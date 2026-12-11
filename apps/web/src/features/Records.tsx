@@ -37,6 +37,9 @@ import {
   roles,
   phases,
   taskStatuses,
+  taskPriorities,
+  normalizeTaskPriority,
+  deadlineClassifications,
   inventoryTotals,
   budgetCategorySummaries,
   sponsorMetrics,
@@ -44,7 +47,15 @@ import {
   parseRupees,
 } from "../../../../packages/shared/domain";
 import { api, apiAll, qc, money, shortDate, today } from "../lib/api";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+import {
+  Badge,
+  BlockedIndicator,
+  DeadlineBadge,
+  Empty,
+  ErrorBox,
+  Modal,
+  PriorityBadge,
+} from "../components/ui";
 import {
   BudgetFinanceOverview,
   SponsorshipFinanceOverview,
@@ -123,13 +134,7 @@ export const fieldSets: Record<string, Field[]> = {
     f("assignedUserId", "Assigned account", "user"),
     f("departmentId", "Department", "department"),
     f("status", "Status", "select", [...taskStatuses]),
-    f("priority", "Priority", "select", [
-      "",
-      "Low",
-      "Medium",
-      "High",
-      "Urgent",
-    ]),
+    f("priority", "Priority", "select", [...taskPriorities]),
     f("dateBasis", "Deadline basis", "select", [
       "Fixed",
       "Event start",
@@ -230,8 +235,9 @@ export const columns: Record<string, [string, string][]> = {
   ],
   tasks: [
     ["title", "Task / deliverable"],
-    ["phase", "Phase"],
-    ["ownerLabel", "Owner"],
+    ["priority", "Priority"],
+    ["departmentName", "Department"],
+    ["assigneeDisplay", "Assignee"],
     ["deadline", "Deadline"],
     ["status", "Status"],
   ],
@@ -301,6 +307,7 @@ export function display(value: any, key: string) {
     return money(value);
   if (["status", "stage", "briefingStatus", "checkInStatus"].includes(key))
     return <Badge>{value}</Badge>;
+  if (key === "priority") return <PriorityBadge priority={value} />;
   if (["deadline", "followUp", "paymentDate"].includes(key))
     return shortDate(value);
   if (key.endsWith("At"))
@@ -324,12 +331,28 @@ export function Records({
   const [sub,setSub]=useState(group.find(m=>scope(access,m,"view"))||group[0]);
   const module=group.length>1?sub:baseModule;
   const [departmentFilter, setDepartmentFilter] = useState("");
+  const [priorityFilter, setPriorityFilter] = useState("");
+  const [assigneeFilter, setAssigneeFilter] = useState("");
+  const [dueClassFilter, setDueClassFilter] = useState("");
+  const [blockedFilter, setBlockedFilter] = useState("");
+  const [importantOnly, setImportantOnly] = useState(false);
+  const [dueFrom, setDueFrom] = useState("");
+  const [dueTo, setDueTo] = useState("");
   const departmentsQuery = useQuery({
     queryKey: ["event", eventId, "filterDepartments"],
     queryFn: () => apiAll(`/events/${eventId}/departments`),
     enabled:
       ["tasks", "volunteers"].includes(module) &&
       !!scope(access, "departments", "view"),
+  });
+  const assigneesQuery = useQuery({
+    queryKey: ["event", eventId, "filterAssignees"],
+    queryFn: () => api(`/events/${eventId}/assignees`),
+    enabled:
+      module === "tasks" &&
+      ["tasks", "departments", "volunteers", "sponsors"].some((m) =>
+        ["all", "department"].includes(String(scope(access, m, "edit"))),
+      ),
   });
   const [query, setQuery] = useState(""),
     [status, setStatus] = useState("All statuses"),
@@ -356,11 +379,36 @@ export function Records({
       status,
       view,
       departmentFilter,
+      priorityFilter,
+      assigneeFilter,
+      dueClassFilter,
+      blockedFilter,
+      importantOnly,
+      dueFrom,
+      dueTo,
+      sortBy,
     ],
-    queryFn: () =>
-      api(
-        `${base}/${module}?q=${encodeURIComponent(query)}&page=${page}&limit=50&status=${status === "All statuses" ? "" : encodeURIComponent(status)}&mine=${view === "My tasks"}&departmentId=${departmentFilter}`,
-      ),
+    queryFn: () => {
+      const params = new URLSearchParams({
+        q: query,
+        page: String(page),
+        limit: "50",
+        status: status === "All statuses" ? "" : status,
+        mine: String(view === "My tasks"),
+        departmentId: departmentFilter,
+      });
+      if (module === "tasks") {
+        if (priorityFilter) params.set("priority", priorityFilter);
+        if (assigneeFilter) params.set("assignedUserId", assigneeFilter);
+        if (dueClassFilter) params.set("dueClass", dueClassFilter);
+        if (blockedFilter) params.set("blocked", blockedFilter);
+        if (importantOnly) params.set("important", "true");
+        if (dueFrom) params.set("dueFrom", dueFrom);
+        if (dueTo) params.set("dueTo", dueTo);
+        if (sortBy !== "default") params.set("sortBy", sortBy);
+      }
+      return api(`${base}/${module}?${params.toString()}`);
+    },
   });
   const rawItems = q.data?.items || [];
   const budgetSummaries =
@@ -373,6 +421,13 @@ export function Records({
         )
       : [];
   const data = rawItems.map((r: any, idx: number) => {
+    if (module === "tasks")
+      return {
+        ...r,
+        priority: normalizeTaskPriority(r.priority),
+        departmentName: r.departmentName || r.department?.name || "",
+        assigneeDisplay: r.assigneeName || r.ownerLabel || "",
+      };
     if (module === "inventory") return { ...r, ...inventoryTotals(r) };
     if (module === "budget") return { ...r, ...budgetSummaries[idx] };
     if (module === "expenses")
@@ -459,6 +514,13 @@ export function Records({
             (f) => f.key === "status" || f.key === "stage",
           )?.options || [];
   const sortOptions: Record<string, [string, string][]> = {
+    tasks: [
+      ["default", "Sort: Default"],
+      ["priority", "Priority (Critical first)"],
+      ["deadline", "Deadline urgency"],
+      ["updated", "Recently updated"],
+      ["title", "Title (A–Z)"],
+    ],
     budget: [
       ["default", "Sort: Default"],
       ["planned-desc", "Planned (high-low)"],
@@ -611,11 +673,89 @@ export function Records({
                 ))}
               </select>
             )}
+            {module === "tasks" && (
+              <>
+                <select
+                  aria-label="Filter priority"
+                  value={priorityFilter}
+                  onChange={(e) => {
+                    setPriorityFilter(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">All priorities</option>
+                  {taskPriorities.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+                {assigneesQuery.data?.items && (
+                  <select
+                    aria-label="Filter assignee"
+                    value={assigneeFilter}
+                    onChange={(e) => {
+                      setAssigneeFilter(e.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="">All assignees</option>
+                    <option value="unassigned">Unassigned</option>
+                    {assigneesQuery.data.items.map((u: any) => (
+                      <option key={u.id} value={u.id}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <select
+                  aria-label="Filter deadline classification"
+                  value={dueClassFilter}
+                  onChange={(e) => {
+                    setDueClassFilter(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">All deadlines</option>
+                  {deadlineClassifications.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter blocked state"
+                  value={blockedFilter}
+                  onChange={(e) => {
+                    setBlockedFilter(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">All dependency states</option>
+                  <option value="true">Blocked only</option>
+                  <option value="false">Unblocked only</option>
+                </select>
+                <button
+                  type="button"
+                  className={importantOnly ? "selected" : ""}
+                  aria-pressed={importantOnly}
+                  onClick={() => {
+                    setImportantOnly((v) => !v);
+                    setPage(1);
+                  }}
+                >
+                  Needs attention
+                </button>
+              </>
+            )}
             {sortOptions[module] && (
               <select
                 aria-label="Sort records"
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
+                onChange={(e) => {
+                  setSortBy(e.target.value);
+                  setPage(1);
+                }}
               >
                 {sortOptions[module].map(([val, label]) => (
                   <option key={val} value={val}>
@@ -641,16 +781,77 @@ export function Records({
           </div>
         </div>
         {module === "tasks" && (
-          <div className="tabs inset">
-            {["Table", "Board", "My tasks"].map((v) => (
-              <button
-                key={v}
-                className={view === v ? "selected" : ""}
-                onClick={() => setView(v)}
-              >
-                {v}
-              </button>
-            ))}
+          <div className="task-extra-filters">
+            <div className="tabs inset">
+              {["Table", "Board", "My tasks"].map((v) => (
+                <button
+                  key={v}
+                  className={view === v ? "selected" : ""}
+                  onClick={() => {
+                    setView(v);
+                    setPage(1);
+                  }}
+                >
+                  {v}
+                </button>
+              ))}
+            </div>
+            <div className="task-date-range">
+              <label>
+                Due from
+                <input
+                  aria-label="Due from date"
+                  type="date"
+                  value={dueFrom}
+                  onChange={(e) => {
+                    setDueFrom(e.target.value);
+                    setPage(1);
+                  }}
+                />
+              </label>
+              <label>
+                Due to
+                <input
+                  aria-label="Due to date"
+                  type="date"
+                  value={dueTo}
+                  onChange={(e) => {
+                    setDueTo(e.target.value);
+                    setPage(1);
+                  }}
+                />
+              </label>
+              {(priorityFilter ||
+                assigneeFilter ||
+                dueClassFilter ||
+                blockedFilter ||
+                importantOnly ||
+                dueFrom ||
+                dueTo ||
+                departmentFilter ||
+                status !== "All statuses" ||
+                query) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setStatus("All statuses");
+                    setDepartmentFilter("");
+                    setPriorityFilter("");
+                    setAssigneeFilter("");
+                    setDueClassFilter("");
+                    setBlockedFilter("");
+                    setImportantOnly(false);
+                    setDueFrom("");
+                    setDueTo("");
+                    setSortBy("default");
+                    setPage(1);
+                  }}
+                >
+                  Reset filters
+                </button>
+              )}
+            </div>
           </div>
         )}
         <ErrorBox error={q.error || error} />
@@ -685,19 +886,45 @@ export function Records({
                 </h3>
                 {items
                   .filter((t: any) => t.status === s)
-                  .map((t: any) => (
-                    <button
-                      className="kanban-card"
-                      onClick={() => setDetail(t)}
-                      key={t.id}
-                    >
-                      <Badge>{t.phase}</Badge>
-                      <strong>{t.title}</strong>
-                      <small>
-                        {shortDate(t.deadline)} · {t.ownerLabel || "Unassigned"}
-                      </small>
-                    </button>
-                  ))}
+                  .map((t: any) => {
+                    const cardTone = t.isCriticalBlocked
+                      ? "task-critical-blocked"
+                      : t.isOverdue
+                        ? "task-overdue"
+                        : t.isCritical
+                          ? "task-critical"
+                          : t.isBlocked
+                            ? "task-blocked"
+                            : "";
+                    return (
+                      <button
+                        className={`kanban-card ${cardTone}`}
+                        onClick={() => setDetail(t)}
+                        key={t.id}
+                      >
+                        <div className="badge-group">
+                          <PriorityBadge priority={t.priority} />
+                          <BlockedIndicator
+                            isBlocked={t.isBlocked}
+                            isCriticalBlocked={t.isCriticalBlocked}
+                            unresolvedCount={t.unresolvedDependencyCount}
+                            reason={t.blockedReason}
+                          />
+                        </div>
+                        <strong>{t.title}</strong>
+                        <div className="badge-group">
+                          <DeadlineBadge
+                            classification={t.classification}
+                            dueLabel={t.dueLabel}
+                          />
+                        </div>
+                        <small>
+                          {shortDate(t.deadline)} · {t.departmentName || t.phase} ·{" "}
+                          {t.assigneeDisplay || "Unassigned"}
+                        </small>
+                      </button>
+                    );
+                  })}
               </section>
             ))}
           </div>
@@ -717,28 +944,62 @@ export function Records({
                 </tr>
               </thead>
               <tbody>
-                {items.map((r: any) => (
-                  <tr key={r.id}>
-                    {(columns[module] || []).map(([key], i) => (
-                      <td key={key} className={i === 0 ? "primary-cell" : ""}>
-                        {display(r[key], key)}
-                      </td>
-                    ))}
-                    {module !== "activity" && (
-                      <td>
-                        <button
-                          className="row-open"
-                          aria-label={
-                            "Open " + (r.name || r.title || r.description)
-                          }
-                          onClick={() => setDetail(r)}
-                        >
-                          <ArrowUpRight size={18} />
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
+                {items.map((r: any) => {
+                  const rowTone =
+                    module === "tasks"
+                      ? r.isCriticalBlocked
+                        ? "task-row-critical-blocked"
+                        : r.isOverdue
+                          ? "task-row-overdue"
+                          : r.isCritical
+                            ? "task-row-critical"
+                            : ""
+                      : "";
+                  return (
+                    <tr key={r.id} className={rowTone}>
+                      {(columns[module] || []).map(([key], i) => (
+                        <td key={key} className={i === 0 ? "primary-cell" : ""}>
+                          {module === "tasks" && key === "title" ? (
+                            <div className="task-title-cell">
+                              <span>{r.title}</span>
+                              <div className="badge-group">
+                                <BlockedIndicator
+                                  isBlocked={r.isBlocked}
+                                  isCriticalBlocked={r.isCriticalBlocked}
+                                  unresolvedCount={r.unresolvedDependencyCount}
+                                  reason={r.blockedReason}
+                                />
+                              </div>
+                            </div>
+                          ) : module === "tasks" && key === "deadline" ? (
+                            <div className="task-deadline-cell">
+                              <span>{shortDate(r.deadline)}</span>
+                              <DeadlineBadge
+                                classification={r.classification}
+                                dueLabel={r.dueLabel}
+                              />
+                            </div>
+                          ) : (
+                            display(r[key], key)
+                          )}
+                        </td>
+                      ))}
+                      {module !== "activity" && (
+                        <td>
+                          <button
+                            className="row-open"
+                            aria-label={
+                              "Open " + (r.name || r.title || r.description)
+                            }
+                            onClick={() => setDetail(r)}
+                          >
+                            <ArrowUpRight size={18} />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -803,9 +1064,53 @@ export function Records({
           title={detail.name || detail.title || detail.description}
           close={() => setDetail(null)}
         >
-          <RecordTools module={module} item={detail} eventId={eventId} access={access} notify={notify} refresh={()=>setDetail(null)}/>
+          {module === "tasks" && detail.isBlocked && (
+            <div
+              className={
+                detail.isCriticalBlocked
+                  ? "error critical-blocked-alert"
+                  : "notice"
+              }
+              role="status"
+            >
+              <AlertTriangle size={18} />
+              <span>
+                <strong>
+                  {detail.isCriticalBlocked
+                    ? "CRITICAL PRIORITY · TASK BLOCKED: "
+                    : "Blocked: "}
+                </strong>
+                {detail.blockedReason || "Waiting on unfinished prerequisites."}
+              </span>
+            </div>
+          )}
+          <RecordTools
+            module={module}
+            item={detail}
+            eventId={eventId}
+            access={access}
+            notify={notify}
+            refresh={() => setDetail(null)}
+            onOpenTask={async (targetTaskId) => {
+              try {
+                const nextTask = await api(
+                  `${base}/tasks/${targetTaskId}`,
+                );
+                setDetail(nextTask);
+              } catch (e) {
+                setError((e as Error).message);
+              }
+            }}
+          />
             <div className="detail-meta">
+            {detail.priority && <PriorityBadge priority={detail.priority} />}
             {detail.status && <Badge>{detail.status}</Badge>}
+            {module === "tasks" && detail.classification && (
+              <DeadlineBadge
+                classification={detail.classification}
+                dueLabel={detail.dueLabel}
+              />
+            )}
             {detail.source && (
               <span className="muted">
                 Imported · {detail.source.worksheet} / {detail.source.range}
@@ -859,23 +1164,27 @@ export function Records({
                 >
                   Add comment
                 </button>
-                <button
-                  onClick={() =>
-                    openAction("Add dependency", "dependencies", [
-                      {
-                        ...f("dependsOnId", "Depends on task", "task", undefined, true),
-                        excludeIds: [
-                          detail.id,
-                          ...(detail.dependencies || []).map(
-                            (d: any) => d.dependsOnId,
-                          ),
-                        ],
-                      },
-                    ])
-                  }
-                >
-                  Add dependency
-                </button>
+                {!["assigned", "own"].includes(
+                  String(scope(access, "tasks", "edit")),
+                ) && (
+                  <button
+                    onClick={() =>
+                      openAction("Add dependency", "dependencies", [
+                        {
+                          ...f("dependsOnId", "Depends on task", "task", undefined, true),
+                          excludeIds: [
+                            detail.id,
+                            ...(detail.dependencies || []).map(
+                              (d: any) => d.dependsOnId,
+                            ),
+                          ],
+                        },
+                      ])
+                    }
+                  >
+                    Add dependency
+                  </button>
+                )}
               </>
             )}
             {module === "sponsors" && canEdit && !detail.opportunities?.length && (
@@ -1337,7 +1646,11 @@ export function FormModal({
                       key={optQuery ? `${field.key}-${rawOpts ? "ready" : "loading"}` : field.key}
                       aria-label={field.label}
                       name={field.key}
-                      defaultValue={value ?? (field.options?.[0] || "")}
+                      defaultValue={
+                        field.key === "priority"
+                          ? normalizeTaskPriority(value)
+                          : (value ?? (field.options?.[0] || ""))
+                      }
                       disabled={!!optQuery?.isLoading}
                       required={
                         field.required ||

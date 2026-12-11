@@ -15,6 +15,30 @@ export const taskStatuses = [
   "Completed",
   "Cancelled",
 ] as const;
+export const taskPriorities = ["Critical", "High", "Medium", "Low"] as const;
+export type TaskPriority = (typeof taskPriorities)[number];
+export const taskPriorityRank: Record<TaskPriority, number> = {
+  Critical: 0,
+  High: 1,
+  Medium: 2,
+  Low: 3,
+};
+export function normalizeTaskPriority(raw?: string | null): TaskPriority {
+  if (raw === "Critical" || raw === "Urgent") return "Critical";
+  if (raw === "High") return "High";
+  if (raw === "Low") return "Low";
+  return "Medium";
+}
+export const defaultEventTimeZone = "Asia/Kolkata";
+export function resolveTimeZone(tz?: string | null): string {
+  const candidate = tz?.trim() || defaultEventTimeZone;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: candidate });
+    return candidate;
+  } catch {
+    return defaultEventTimeZone;
+  }
+}
 export const phases = [
   "Foundation",
   "Setup",
@@ -77,7 +101,7 @@ export const schemas = {
     fixedDate: date.nullable().optional(),
     offsetDays: z.number().int().min(-730).max(730).nullable().optional(),
     status: z.enum(taskStatuses),
-    priority: z.enum(["Low", "Medium", "High", "Urgent"]).nullable().optional(),
+    priority: z.enum(taskPriorities).nullable().optional(),
     nextAction: optional,
     blocker: optional,
   }),
@@ -180,6 +204,20 @@ export const eventSchema = z
     startDate: date,
     endDate: date,
     durationHours: z.number().int().min(1).max(168),
+    timezone: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .refine((tz) => {
+        try {
+          new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+          return true;
+        } catch {
+          return false;
+        }
+      }, "Invalid IANA timezone")
+      .default(defaultEventTimeZone),
     status: z.enum([
       "Proposed",
       "Confirmed",
@@ -862,4 +900,534 @@ export function computeProfileCompletion(profile: {
     percent: Math.round((completedCount / items.length) * 100),
     items,
   };
+}
+
+export const deadlineClassifications = [
+  "Overdue",
+  "Due Today",
+  "Due Soon",
+  "On Track",
+  "No Deadline",
+  "Completed",
+  "Cancelled",
+] as const;
+export type DeadlineClassification = (typeof deadlineClassifications)[number];
+
+export function formatDateInTimeZone(dateObj: Date, timeZone?: string | null): string {
+  const tz = resolveTimeZone(timeZone);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(dateObj);
+}
+
+export function classifyTaskDeadline(
+  task: { status: string; deadline?: string | null },
+  options?: { now?: Date; timeZone?: string | null },
+): {
+  classification: DeadlineClassification;
+  isOverdue: boolean;
+  isDueToday: boolean;
+  isDueSoon: boolean;
+  dueLabel: string;
+  urgencyScore: number;
+} {
+  if (task.status === "Completed") {
+    return {
+      classification: "Completed",
+      isOverdue: false,
+      isDueToday: false,
+      isDueSoon: false,
+      dueLabel: "Completed",
+      urgencyScore: 5,
+    };
+  }
+  if (task.status === "Cancelled") {
+    return {
+      classification: "Cancelled",
+      isOverdue: false,
+      isDueToday: false,
+      isDueSoon: false,
+      dueLabel: "Cancelled",
+      urgencyScore: 6,
+    };
+  }
+  const raw = task.deadline?.trim();
+  if (!raw) {
+    return {
+      classification: "No Deadline",
+      isOverdue: false,
+      isDueToday: false,
+      isDueSoon: false,
+      dueLabel: "No deadline",
+      urgencyScore: 4,
+    };
+  }
+  const now = options?.now ?? new Date();
+  const tz = resolveTimeZone(options?.timeZone);
+  const todayLocal = formatDateInTimeZone(now, tz);
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const diffDays = Math.round(
+      (Date.parse(raw + "T00:00:00Z") - Date.parse(todayLocal + "T00:00:00Z")) /
+        86400000,
+    );
+    if (diffDays < 0) {
+      return {
+        classification: "Overdue",
+        isOverdue: true,
+        isDueToday: false,
+        isDueSoon: false,
+        dueLabel:
+          diffDays === -1 ? "1 day overdue" : `${Math.abs(diffDays)} days overdue`,
+        urgencyScore: 0,
+      };
+    }
+    if (diffDays === 0) {
+      return {
+        classification: "Due Today",
+        isOverdue: false,
+        isDueToday: true,
+        isDueSoon: false,
+        dueLabel: "Due today",
+        urgencyScore: 1,
+      };
+    }
+    const cutoffLocal = formatDateInTimeZone(
+      new Date(now.getTime() + 72 * 3600000),
+      tz,
+    );
+    if (raw <= cutoffLocal) {
+      return {
+        classification: "Due Soon",
+        isOverdue: false,
+        isDueToday: false,
+        isDueSoon: true,
+        dueLabel: diffDays === 1 ? "Due tomorrow" : `Due in ${diffDays} days`,
+        urgencyScore: 2,
+      };
+    }
+    return {
+      classification: "On Track",
+      isOverdue: false,
+      isDueToday: false,
+      isDueSoon: false,
+      dueLabel: `Due in ${diffDays} days`,
+      urgencyScore: 3,
+    };
+  }
+
+  const dueMs = Date.parse(raw);
+  if (Number.isNaN(dueMs)) {
+    return {
+      classification: "No Deadline",
+      isOverdue: false,
+      isDueToday: false,
+      isDueSoon: false,
+      dueLabel: "No deadline",
+      urgencyScore: 4,
+    };
+  }
+  const diffHours = (dueMs - now.getTime()) / 3600000;
+  if (dueMs < now.getTime()) {
+    const absH = Math.abs(diffHours);
+    return {
+      classification: "Overdue",
+      isOverdue: true,
+      isDueToday: false,
+      isDueSoon: false,
+      dueLabel:
+        absH < 24
+          ? `${Math.max(1, Math.ceil(absH))}h overdue`
+          : `${Math.ceil(absH / 24)}d overdue`,
+      urgencyScore: 0,
+    };
+  }
+  const dueLocal = formatDateInTimeZone(new Date(dueMs), tz);
+  if (dueLocal === todayLocal) {
+    return {
+      classification: "Due Today",
+      isOverdue: false,
+      isDueToday: true,
+      isDueSoon: false,
+      dueLabel: diffHours <= 1 ? "Due <1h" : `Due in ${Math.ceil(diffHours)}h`,
+      urgencyScore: 1,
+    };
+  }
+  if (dueMs <= now.getTime() + 72 * 3600000) {
+    return {
+      classification: "Due Soon",
+      isOverdue: false,
+      isDueToday: false,
+      isDueSoon: true,
+      dueLabel:
+        diffHours <= 24
+          ? `Due in ${Math.ceil(diffHours)}h`
+          : `Due in ${Math.ceil(diffHours / 24)}d`,
+      urgencyScore: 2,
+    };
+  }
+  return {
+    classification: "On Track",
+    isOverdue: false,
+    isDueToday: false,
+    isDueSoon: false,
+    dueLabel: `Due in ${Math.ceil(diffHours / 24)}d`,
+    urgencyScore: 3,
+  };
+}
+
+export function computeTaskBlocking(task: {
+  status: string;
+  blocker?: string | null;
+  dependencies?: Array<{
+    id?: string;
+    dependsOnId: string;
+    dependsOn?: {
+      id: string;
+      title?: string | null;
+      status: string;
+      archived?: boolean;
+    } | null;
+  }>;
+}) {
+  const activeDeps = (task.dependencies || []).filter(
+    (d) => d.dependsOn && !d.dependsOn.archived,
+  );
+  const unresolved = activeDeps.filter(
+    (d) =>
+      d.dependsOn!.status !== "Completed" && d.dependsOn!.status !== "Cancelled",
+  );
+  const isDependencyBlocked = unresolved.length > 0;
+  const hasManualBlock =
+    task.status === "Blocked" || Boolean(task.blocker?.trim());
+  const isBlocked = isDependencyBlocked || hasManualBlock;
+  const visibleTitles = unresolved
+    .map((d) => d.dependsOn?.title)
+    .filter((t): t is string => Boolean(t));
+  let blockedReason: string | null = null;
+  if (isDependencyBlocked) {
+    const base = `Waiting on ${unresolved.length} prerequisite ${
+      unresolved.length === 1 ? "task" : "tasks"
+    }`;
+    blockedReason = visibleTitles.length
+      ? `${base}: ${visibleTitles.slice(0, 3).join(", ")}${
+          visibleTitles.length > 3 ? ` (+${visibleTitles.length - 3} more)` : ""
+        }`
+      : base;
+  } else if (task.blocker?.trim()) {
+    blockedReason = task.blocker.trim();
+  } else if (task.status === "Blocked") {
+    blockedReason = "Marked Blocked";
+  }
+  return {
+    dependencyCount: activeDeps.length,
+    unresolvedDependencyCount: unresolved.length,
+    isDependencyBlocked,
+    isBlocked,
+    blockedReason,
+  };
+}
+
+export function computeTaskImportance(
+  task: {
+    status: string;
+    priority?: string | null;
+    deadline?: string | null;
+    blocker?: string | null;
+    dependencies?: any[];
+  },
+  options?: { now?: Date; timeZone?: string | null },
+) {
+  const priority = normalizeTaskPriority(task.priority);
+  const dl = classifyTaskDeadline(task, options);
+  const block = computeTaskBlocking(task);
+  const isOpen = !["Completed", "Cancelled"].includes(task.status);
+  const isCritical = priority === "Critical";
+  const isCriticalBlocked = isOpen && isCritical && block.isBlocked;
+  const attentionReasons: string[] = [];
+  if (isOpen && isCritical) attentionReasons.push("Critical");
+  if (dl.isOverdue) attentionReasons.push("Overdue");
+  else if (dl.isDueToday) attentionReasons.push("Due Today");
+  else if (dl.isDueSoon) attentionReasons.push("Due Soon");
+  if (isOpen && block.isBlocked) attentionReasons.push("Blocked");
+  const isImportant = isOpen && attentionReasons.length > 0;
+  return {
+    priority,
+    ...dl,
+    ...block,
+    isCritical,
+    isCriticalBlocked,
+    isImportant,
+    attentionReasons,
+  };
+}
+
+export type DepartmentWorkloadSummary = {
+  departmentId: string;
+  departmentName: string;
+  totalTasks: number;
+  completedTasks: number;
+  inProgressTasks: number;
+  overdueTasks: number;
+  blockedTasks: number;
+  criticalTasks: number;
+  assignedTasks: number;
+  unassignedTasks: number;
+  completionPercent: number;
+};
+
+export type OrganizerWorkloadSummary = {
+  userId: string;
+  name: string;
+  totalAssigned: number;
+  openAssigned: number;
+  overdueAssigned: number;
+  blockedAssigned: number;
+  criticalAssigned: number;
+  completedAssigned: number;
+};
+
+export function summarizeDepartmentWorkload(
+  tasks: any[],
+  departments: Array<{ id: string; name: string }>,
+  usersById?: Map<string, string> | Record<string, string>,
+  options?: { now?: Date; timeZone?: string | null },
+): {
+  departments: DepartmentWorkloadSummary[];
+  unassignedDepartmentTasks: number;
+  organizers: OrganizerWorkloadSummary[];
+} {
+  const seenIds = new Set<string>();
+  const uniqueTasks: any[] = [];
+  for (const t of tasks) {
+    if (t.id && seenIds.has(t.id)) continue;
+    if (t.id) seenIds.add(t.id);
+    uniqueTasks.push(t);
+  }
+
+  const deptBuckets = new Map<string, DepartmentWorkloadSummary>();
+  for (const d of departments) {
+    deptBuckets.set(d.id, {
+      departmentId: d.id,
+      departmentName: d.name,
+      totalTasks: 0,
+      completedTasks: 0,
+      inProgressTasks: 0,
+      overdueTasks: 0,
+      blockedTasks: 0,
+      criticalTasks: 0,
+      assignedTasks: 0,
+      unassignedTasks: 0,
+      completionPercent: 0,
+    });
+  }
+
+  const orgBuckets = new Map<string, OrganizerWorkloadSummary>();
+  let unassignedDepartmentTasks = 0;
+
+  const lookupUserName = (id: string) => {
+    if (!usersById) return id;
+    if (usersById instanceof Map) return usersById.get(id) || id;
+    return usersById[id] || id;
+  };
+
+  for (const task of uniqueTasks) {
+    const info = computeTaskImportance(task, options);
+    const isCompleted = task.status === "Completed";
+    const isCancelled = task.status === "Cancelled";
+    const isOpen = !isCompleted && !isCancelled;
+
+    if (!task.departmentId) {
+      unassignedDepartmentTasks += 1;
+    } else if (deptBuckets.has(task.departmentId)) {
+      const b = deptBuckets.get(task.departmentId)!;
+      b.totalTasks += 1;
+      if (isCompleted) b.completedTasks += 1;
+      if (task.status === "In progress") b.inProgressTasks += 1;
+      if (info.isOverdue) b.overdueTasks += 1;
+      if (isOpen && info.isBlocked) b.blockedTasks += 1;
+      if (isOpen && info.isCritical) b.criticalTasks += 1;
+      if (task.assignedUserId) b.assignedTasks += 1;
+      else b.unassignedTasks += 1;
+    }
+
+    if (task.assignedUserId) {
+      const uid = String(task.assignedUserId);
+      if (!orgBuckets.has(uid)) {
+        orgBuckets.set(uid, {
+          userId: uid,
+          name: lookupUserName(uid),
+          totalAssigned: 0,
+          openAssigned: 0,
+          overdueAssigned: 0,
+          blockedAssigned: 0,
+          criticalAssigned: 0,
+          completedAssigned: 0,
+        });
+      }
+      const o = orgBuckets.get(uid)!;
+      o.totalAssigned += 1;
+      if (isCompleted) o.completedAssigned += 1;
+      if (isOpen) {
+        o.openAssigned += 1;
+        if (info.isOverdue) o.overdueAssigned += 1;
+        if (info.isBlocked) o.blockedAssigned += 1;
+        if (info.isCritical) o.criticalAssigned += 1;
+      }
+    }
+  }
+
+  const departmentSummaries = [...deptBuckets.values()].map((b) => {
+    const eligibleCount = uniqueTasks.filter(
+      (t) => t.departmentId === b.departmentId && t.status !== "Cancelled",
+    ).length;
+    return {
+      ...b,
+      completionPercent: eligibleCount
+        ? Math.round((b.completedTasks * 100) / eligibleCount)
+        : 0,
+    };
+  });
+
+  const organizerSummaries = [...orgBuckets.values()].sort(
+    (a, b) =>
+      b.overdueAssigned - a.overdueAssigned ||
+      b.criticalAssigned - a.criticalAssigned ||
+      b.openAssigned - a.openAssigned ||
+      a.name.localeCompare(b.name),
+  );
+
+  return {
+    departments: departmentSummaries,
+    unassignedDepartmentTasks,
+    organizers: organizerSummaries,
+  };
+}
+
+export function summarizeOrganizerTasks(
+  tasks: any[],
+  userId: string,
+  options?: { now?: Date; timeZone?: string | null },
+) {
+  const mine = tasks.filter((t) => t.assignedUserId === userId);
+  let open = 0,
+    dueToday = 0,
+    dueSoon = 0,
+    overdue = 0,
+    blocked = 0,
+    completed = 0,
+    important = 0,
+    critical = 0;
+
+  for (const t of mine) {
+    const info = computeTaskImportance(t, options);
+    if (t.status === "Completed") completed += 1;
+    else if (t.status !== "Cancelled") {
+      open += 1;
+      if (info.isOverdue) overdue += 1;
+      if (info.isDueToday) dueToday += 1;
+      if (info.isDueSoon) dueSoon += 1;
+      if (info.isBlocked) blocked += 1;
+      if (info.isImportant) important += 1;
+      if (info.isCritical) critical += 1;
+    }
+  }
+  return {
+    all: mine.length,
+    open,
+    dueToday,
+    dueSoon,
+    overdue,
+    blocked,
+    completed,
+    important,
+    critical,
+  };
+}
+
+export function compareTasks(
+  a: any,
+  b: any,
+  sortBy: string,
+  options?: { now?: Date; timeZone?: string | null },
+): number {
+  if (sortBy === "priority") {
+    const pa = taskPriorityRank[normalizeTaskPriority(a.priority)];
+    const pb = taskPriorityRank[normalizeTaskPriority(b.priority)];
+    if (pa !== pb) return pa - pb;
+    const da = classifyTaskDeadline(a, options).urgencyScore;
+    const db = classifyTaskDeadline(b, options).urgencyScore;
+    if (da !== db) return da - db;
+    return String(a.deadline || "z").localeCompare(String(b.deadline || "z"));
+  }
+  if (sortBy === "deadline") {
+    const ca = classifyTaskDeadline(a, options);
+    const cb = classifyTaskDeadline(b, options);
+    if (ca.urgencyScore !== cb.urgencyScore)
+      return ca.urgencyScore - cb.urgencyScore;
+    return String(a.deadline || "z").localeCompare(String(b.deadline || "z"));
+  }
+  if (sortBy === "updated") {
+    return (
+      Date.parse(String(b.updatedAt || 0)) -
+      Date.parse(String(a.updatedAt || 0))
+    );
+  }
+  if (sortBy === "title") {
+    return String(a.title || "").localeCompare(String(b.title || ""));
+  }
+  return 0;
+}
+
+export function extractTaskDomainEvents(
+  before: {
+    assignedUserId?: string | null;
+    priority?: string | null;
+    deadline?: string | null;
+    status?: string;
+    isDependencyBlocked?: boolean;
+  } | null,
+  after: {
+    assignedUserId?: string | null;
+    priority?: string | null;
+    deadline?: string | null;
+    status: string;
+    isDependencyBlocked?: boolean;
+  },
+): string[] {
+  const events: string[] = [];
+  if (!before) {
+    if (after.assignedUserId) events.push("task_assigned");
+    if (after.status === "Completed") events.push("task_completed");
+    return events;
+  }
+  const prevAssignee = before.assignedUserId || null;
+  const nextAssignee = after.assignedUserId || null;
+  if (prevAssignee !== nextAssignee) {
+    events.push(prevAssignee ? "task_reassigned" : "task_assigned");
+  }
+  if (
+    normalizeTaskPriority(before.priority) !==
+    normalizeTaskPriority(after.priority)
+  ) {
+    events.push("priority_changed");
+  }
+  if ((before.deadline || null) !== (after.deadline || null)) {
+    events.push("deadline_changed");
+  }
+  if (before.status !== after.status) {
+    events.push("status_changed");
+    if (after.status === "Completed") events.push("task_completed");
+  }
+  if (
+    before.isDependencyBlocked !== undefined &&
+    after.isDependencyBlocked !== undefined &&
+    before.isDependencyBlocked !== after.isDependencyBlocked
+  ) {
+    events.push(after.isDependencyBlocked ? "task_blocked" : "task_unblocked");
+  }
+  return events;
 }

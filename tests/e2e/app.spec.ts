@@ -728,3 +728,101 @@ test("supports institutional invitation onboarding, resend, invalid-link UX, and
   ).toBeVisible();
   await orgCtx.close();
 });
+
+test("supports task priorities, My Tasks views, deadline/blocked warnings, combined filters, workload dashboard, and mobile layout", async ({
+  page,
+}) => {
+  // 1. Create a prerequisite task and a Critical, Overdue, Assigned task via Task Tracker.
+  await page.getByRole("button", { name: "Task Tracker", exact: true }).click();
+
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  let dlg = page.getByRole("dialog");
+  await dlg.getByLabel("Task title").fill("E2E Stage Setup Prerequisite");
+  await dlg.getByLabel("Priority", { exact: true }).selectOption("High");
+  await dlg.getByLabel("Fixed deadline").fill("2020-02-01");
+  await dlg.getByRole("button", { name: "Save changes" }).click();
+  await expect(dlg).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  dlg = page.getByRole("dialog");
+  await dlg.getByLabel("Task title").fill("E2E Critical Power Check");
+  await dlg.getByLabel("Priority", { exact: true }).selectOption("Critical");
+  await dlg.getByLabel("Assigned account").selectOption({ index: 1 });
+  await dlg.getByLabel("Fixed deadline").fill("2020-02-02");
+  await dlg.getByRole("button", { name: "Save changes" }).click();
+  await expect(dlg).not.toBeVisible();
+
+  // Attach unfinished dependency to trigger Critical + Blocked banner without changing status.
+  await page.getByRole("button", { name: "Open E2E Critical Power Check" }).click();
+  await page.getByRole("button", { name: "Add dependency" }).click();
+  dlg = page.getByRole("dialog").filter({
+    has: page.getByRole("heading", { name: "Add dependency", exact: true }),
+  });
+  const prereqVal = await dlg
+    .getByLabel("Depends on task")
+    .locator("option", { hasText: "E2E Stage Setup Prerequisite" })
+    .first()
+    .getAttribute("value");
+  await dlg.getByLabel("Depends on task").selectOption(prereqVal!);
+  await dlg.getByRole("button", { name: "Save changes" }).click();
+  await expect(dlg).not.toBeVisible();
+
+  // Filter by Priority + Needs attention + Board view preservation.
+  await page.getByLabel("Filter priority").selectOption("Critical");
+  await page.getByRole("button", { name: "Needs attention" }).click();
+  await expect(page.getByRole("button", { name: "Open E2E Critical Power Check" })).toBeVisible();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  await expect(page.locator(".kanban-card", { hasText: "E2E Critical Power Check" })).toBeVisible();
+
+  // 2. My Tasks navigation, presets, Critical+Blocked warning, and prerequisite navigation.
+  await page.getByRole("button", { name: "My Tasks", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "My Tasks", exact: true, level: 1 })).toBeVisible();
+  await page.getByRole("tab", { name: "Overdue" }).click();
+  await expect(page.getByRole("button", { name: "Open E2E Critical Power Check" })).toBeVisible();
+  await page.getByRole("tab", { name: "Blocked" }).click();
+  await page.getByRole("button", { name: "Open E2E Critical Power Check" }).click();
+  await expect(page.getByText(/CRITICAL PRIORITY · TASK BLOCKED/i)).toBeVisible();
+  await page.getByRole("button", { name: "View prerequisite" }).click();
+  await expect(page.getByRole("heading", { name: "E2E Stage Setup Prerequisite" })).toBeVisible();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+  await expect(page.getByRole("tab", { name: "Blocked", selected: true })).toBeVisible();
+
+  // 3. Dashboard personalized My Task Summary + Department workload analytics.
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await expect(page.getByText("MY TASK SUMMARY")).toBeVisible();
+  await expect(page.getByText("Workload by department")).toBeVisible();
+  await expect(page.getByText("Assigned organizer workload")).toBeVisible();
+
+  // 4. Responsive overflow checks across Desktop, Laptop, Tablet, and Mobile on Dashboard, My Tasks, and Task Tracker.
+  const menuBtn = page.getByRole("button", { name: "Open navigation" });
+  const navGo = async (label: string) => {
+    if (await menuBtn.isVisible()) await menuBtn.click();
+    await page.getByRole("button", { name: label, exact: true }).click();
+  };
+  for (const vp of [
+    { width: 1440, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 768, height: 1024 },
+    { width: 390, height: 844 },
+    { width: 360, height: 800 },
+  ]) {
+    await page.setViewportSize(vp);
+    await navGo("Overview");
+    const dashOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(dashOverflow).toBeLessThanOrEqual(1);
+
+    await navGo("My Tasks");
+    const myOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(myOverflow).toBeLessThanOrEqual(1);
+
+    await navGo("Task Tracker");
+    const taskOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(taskOverflow).toBeLessThanOrEqual(1);
+  }
+});
