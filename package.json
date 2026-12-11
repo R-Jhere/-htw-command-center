@@ -15,6 +15,7 @@
     "import:confirm": "tsx scripts/import/workbook.ts --confirm",
     "notifications:run": "tsx scripts/notifications/worker.ts",
     "admin:create": "tsx scripts/admin.ts",
+    "admin:recover": "tsx scripts/recover-admin.ts",
     "start": "tsx apps/api/src/server.ts",
     "test:e2e": "playwright test"
   },

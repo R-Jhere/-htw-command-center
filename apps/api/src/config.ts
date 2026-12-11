@@ -162,3 +162,32 @@ export function validateRuntimeConfig(env: RuntimeEnv): void {
     );
   }
 }
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+export function isAllowedRequestOrigin(
+  requestOrigin: string | undefined,
+  env: RuntimeEnv,
+): boolean {
+  if (!requestOrigin) return false;
+  const appOrigin = env.APP_ORIGIN?.trim();
+  if (!appOrigin) return false;
+  if (requestOrigin === appOrigin) return true;
+  if (env.NODE_ENV === "production") return false;
+  try {
+    const reqUrl = new URL(requestOrigin);
+    const appUrl = new URL(appOrigin);
+    if (reqUrl.origin !== requestOrigin || appUrl.origin !== appOrigin) {
+      return false;
+    }
+    return (
+      reqUrl.protocol === "http:" &&
+      appUrl.protocol === "http:" &&
+      reqUrl.port === appUrl.port &&
+      LOOPBACK_HOSTS.has(reqUrl.hostname) &&
+      LOOPBACK_HOSTS.has(appUrl.hostname)
+    );
+  } catch {
+    return false;
+  }
+}

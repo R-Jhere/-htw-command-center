@@ -18,6 +18,7 @@ import {
   runNotificationWorkers,
   setOutboxHandlerForTests,
 } from "../apps/api/src/notifications";
+import { recoverSuperAdminPassword } from "../apps/api/src/admin-recovery";
 const enabled = process.env.RUN_INTEGRATION === "1";
 describe.skipIf(!enabled)(
   "API integration on an isolated test database",
@@ -2632,6 +2633,131 @@ describe.skipIf(!enabled)(
       expect(runRemEndpoint.status).toBe(200);
       expect(await volTechAgent.get(`${base()}/announcements`)).toBeTruthy();
       expect(await runNotificationWorkers({ eventId })).toBeTruthy();
+    });
+
+    it("accepts local loopback origin alias for login/CSRF and safely resets Super Admin password on htw_test", async () => {
+      const loopbackOrigin = "http://127.0.0.1:5173";
+      const originalPw = `InitialAdmin-${randomUUID()}!`;
+      const recoveryPw = `RecoveredAdmin-${randomUUID()}!`;
+      const saEmail = `recover-sa-${randomUUID()}@example.invalid`;
+      const nonAdminEmail = `recover-vol-${randomUUID()}@example.invalid`;
+      const pwHash = await bcrypt.hash(originalPw, 4);
+
+      const testAdmin = await db.user.create({
+        data: {
+          name: "Test Super Admin",
+          email: saEmail,
+          passwordHash: pwHash,
+          memberships: {
+            create: { eventId, roles: ["Super Admin"], departmentIds: [] },
+          },
+        },
+      });
+      await db.user.create({
+        data: {
+          name: "Non Admin",
+          email: nonAdminEmail,
+          passwordHash: pwHash,
+          memberships: {
+            create: { eventId, roles: ["Volunteer"], departmentIds: [departmentId] },
+          },
+        },
+      });
+
+      // 1. Login via 127.0.0.1:5173 when APP_ORIGIN is localhost:5173 works in non-production, while untrusted origin is rejected.
+      const deniedOrigin = await request(app)
+        .post("/api/v1/auth/login")
+        .set("Origin", "https://evil.example")
+        .send({ email: saEmail, password: originalPw });
+      expect(deniedOrigin.status).toBe(403);
+      expect(deniedOrigin.body.error).toBe("Request origin denied");
+
+      const saAgent = request.agent(app);
+      const loginRes = await saAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", loopbackOrigin)
+        .send({ email: saEmail, password: originalPw });
+      expect(loginRes.status).toBe(200);
+      expect(loginRes.body.csrfToken).toBeTruthy();
+      const csrf1 = loginRes.body.csrfToken;
+
+      // Missing CSRF token still returns 403 even from allowed loopback origin.
+      const missingCsrf = await saAgent
+        .post(`${base()}/notifications/mark-all-read`)
+        .set("Origin", loopbackOrigin)
+        .send({});
+      expect(missingCsrf.status).toBe(403);
+
+      const validCsrf = await saAgent
+        .post(`${base()}/notifications/mark-all-read`)
+        .set("Origin", loopbackOrigin)
+        .set("X-CSRF-Token", csrf1)
+        .send({});
+      expect(validCsrf.status).toBe(200);
+
+      // 2. Rejects invalid confirmation phrase or non-Super-Admin accounts.
+      await expect(
+        recoverSuperAdminPassword({
+          dbClient: db,
+          email: saEmail,
+          confirmPhrase: "wrong",
+          newPassword: recoveryPw,
+        }),
+      ).rejects.toThrow(/Confirmation phrase/);
+
+      await expect(
+        recoverSuperAdminPassword({
+          dbClient: db,
+          email: nonAdminEmail,
+          confirmPhrase: `RESET ${nonAdminEmail}`,
+          newPassword: recoveryPw,
+        }),
+      ).rejects.toThrow(/Super Admin role/);
+
+      // 3. Valid recovery updates only passwordHash, preserves account/role, and revokes prior sessions.
+      const resetRes = await recoverSuperAdminPassword({
+        dbClient: db,
+        email: saEmail,
+        confirmPhrase: `RESET ${saEmail}`,
+        newPassword: recoveryPw,
+      });
+      expect(resetRes.userId).toBe(testAdmin.id);
+      expect(resetRes.sessionsRevoked).toBe(1);
+
+      // Prior session cookie is revoked immediately.
+      expect((await saAgent.get("/api/v1/auth/me")).status).toBe(401);
+
+      // Old password fails, new password succeeds, and role/membership are intact.
+      expect(
+        (
+          await request(app)
+            .post("/api/v1/auth/login")
+            .set("Origin", loopbackOrigin)
+            .send({ email: saEmail, password: originalPw })
+        ).status,
+      ).toBe(401);
+
+      const saAgent2 = request.agent(app);
+      const login2 = await saAgent2
+        .post("/api/v1/auth/login")
+        .set("Origin", loopbackOrigin)
+        .send({ email: saEmail, password: recoveryPw });
+      expect(login2.status).toBe(200);
+      const me2 = await saAgent2.get("/api/v1/auth/me");
+      expect(me2.status).toBe(200);
+      expect(me2.body.user.id).toBe(testAdmin.id);
+      expect(me2.body.memberships[0].roles).toEqual(["Super Admin"]);
+
+      // Audit log recorded cleanly without exposing password or hash.
+      const auditRow = await db.auditLog.findFirst({
+        where: {
+          recordId: testAdmin.id,
+          action: "super admin password recovered locally",
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      expect(auditRow).toBeTruthy();
+      expect(JSON.stringify(auditRow)).not.toContain(recoveryPw);
     });
 
     it("supports shared campus-NAT logins while rate-limiting single-account brute force, distributed spraying, and invalid invitations", async () => {

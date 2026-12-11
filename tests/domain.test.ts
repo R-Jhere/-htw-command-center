@@ -42,7 +42,9 @@ import {
   validateRuntimeConfig,
   parseSessionHours,
   parseInstitutionalDomains,
+  isAllowedRequestOrigin,
 } from "../apps/api/src/config";
+import { assertLocalRecoveryEnvironment } from "../apps/api/src/admin-recovery";
 import {
   AVATAR_MAX_BYTES,
   inspectAvatarBuffer,
@@ -1301,5 +1303,52 @@ describe("Task intelligence, deadlines, dependencies, and workload", () => {
       { userId: "v4", status: "Disabled", access: vol },
     ]);
     expect(recipients).toEqual(["l1", "v1"]);
+  });
+
+  it("allows loopback origin aliases outside production while enforcing exact APP_ORIGIN in production", () => {
+    const devEnv = {
+      NODE_ENV: "development",
+      APP_ORIGIN: "http://localhost:5173",
+    };
+    expect(isAllowedRequestOrigin("http://localhost:5173", devEnv)).toBe(true);
+    expect(isAllowedRequestOrigin("http://127.0.0.1:5173", devEnv)).toBe(true);
+    expect(isAllowedRequestOrigin("http://[::1]:5173", devEnv)).toBe(true);
+    expect(isAllowedRequestOrigin("http://127.0.0.1:3001", devEnv)).toBe(false);
+    expect(isAllowedRequestOrigin("https://127.0.0.1:5173", devEnv)).toBe(false);
+    expect(isAllowedRequestOrigin("http://evil.example:5173", devEnv)).toBe(false);
+    expect(isAllowedRequestOrigin(undefined, devEnv)).toBe(false);
+
+    const prodEnv = {
+      NODE_ENV: "production",
+      APP_ORIGIN: "https://cmd.htw.example",
+    };
+    expect(isAllowedRequestOrigin("https://cmd.htw.example", prodEnv)).toBe(true);
+    expect(isAllowedRequestOrigin("http://127.0.0.1:5173", prodEnv)).toBe(false);
+    expect(isAllowedRequestOrigin("http://localhost:5173", prodEnv)).toBe(false);
+    expect(
+      isAllowedRequestOrigin("http://127.0.0.1:5173", {
+        NODE_ENV: "production",
+        APP_ORIGIN: "http://localhost:5173",
+      }),
+    ).toBe(false);
+
+    expect(() =>
+      assertLocalRecoveryEnvironment({
+        NODE_ENV: "production",
+        DATABASE_URL: "postgresql://u:p@127.0.0.1:5432/htw",
+      }),
+    ).toThrow(/production/i);
+    expect(() =>
+      assertLocalRecoveryEnvironment({
+        NODE_ENV: "development",
+        DATABASE_URL: "postgresql://u:p@db.prod.example:5432/htw",
+      }),
+    ).toThrow(/non-local/i);
+    expect(
+      assertLocalRecoveryEnvironment({
+        NODE_ENV: "development",
+        DATABASE_URL: "postgresql://u:p@127.0.0.1:55432/htw",
+      }),
+    ).toEqual({ host: "127.0.0.1", database: "htw" });
   });
 });

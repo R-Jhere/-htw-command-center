@@ -18,7 +18,7 @@ import {
   readAvatar,
   removeAvatar,
 } from "./storage";
-import { parseInstitutionalDomains } from "./config";
+import { isAllowedRequestOrigin, parseInstitutionalDomains } from "./config";
 import { AVATAR_MAX_BYTES, inspectAvatarBuffer } from "./avatar";
 import {
   buildVerificationEmail,
@@ -88,7 +88,7 @@ app.use((req: AuthRequest, res, next) => {
   res.set("Cache-Control", "no-store");
   if (
     !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
-    (!process.env.APP_ORIGIN || req.headers.origin !== process.env.APP_ORIGIN)
+    !isAllowedRequestOrigin(req.headers.origin, process.env)
   )
     return res.status(403).json({ error: "Request origin denied" });
   next();
