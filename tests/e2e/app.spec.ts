@@ -240,8 +240,8 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
   await page.getByRole("button", { name: /Invitations/ }).click();
   const row = page.locator("tr", { hasText: revEmail });
   await expect(row).toBeVisible();
-  page.once("dialog", (d) => d.accept());
   await row.getByRole("button", { name: "Revoke" }).click();
+  await page.getByRole("button", { name: "Confirm revoke" }).click();
   await expect(row.getByText("Revoked", { exact: true })).toBeVisible();
 });
 test("manages spreadsheet import preview, confirmation, batch history, and safe rollback", async ({
@@ -1035,5 +1035,120 @@ test("supports U3 notification bell, inbox, mark-read, preferences, announcement
   } finally {
     await tech.ctx.close();
     await fin.ctx.close();
+  }
+});
+
+test("supports U4-A navigation shell, ConfirmDialog archive, keyboard focus, reduced motion, and multi-viewport responsiveness", async ({
+  page,
+}) => {
+  // 1. Active nav aria-current, interactive breadcrumb return to Overview, and Page-Not-Found fallback.
+  await page.getByRole("button", { name: "Task Tracker", exact: true }).click();
+  await expect(
+    page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("button", { name: "Task Tracker", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
+  await page
+    .getByRole("navigation", { name: "Breadcrumb" })
+    .getByRole("button", { name: "Workspace", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Mission control." }),
+  ).toBeVisible();
+
+  await page.evaluate(() => {
+    location.hash = "nonexistent-route";
+  });
+  await expect(
+    page.getByRole("heading", { name: "Page not found", level: 1 }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Return to Overview" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Mission control." }),
+  ).toBeVisible();
+
+  // 2. Skip link (fresh load focus order) + Tabs keyboard arrow navigation on Notifications.
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Mission control." }),
+  ).toBeVisible();
+  await page.keyboard.press("Tab");
+  const skip = page.getByRole("link", { name: "Skip to main content" });
+  await expect(skip).toBeFocused();
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const allTab = page.getByRole("tab", { name: "All" });
+  await allTab.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "Unread" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+
+  // 3. Neo-Brutalist ConfirmDialog for record archiving (cancel + confirm without native dialog).
+  await page.getByRole("button", { name: "Task Tracker", exact: true }).click();
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  let dlg = page.getByRole("dialog");
+  await dlg.getByLabel("Task title").fill("U4-A Confirm Archive Task");
+  await dlg.getByRole("button", { name: "Save changes" }).click();
+  await expect(dlg).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Open U4-A Confirm Archive Task" }).click();
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  const confirmDlg = page.getByRole("dialog", { name: "Archive record" });
+  await expect(confirmDlg).toBeVisible();
+  await confirmDlg.getByRole("button", { name: "Confirm archive" }).click();
+  await expect(confirmDlg).not.toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Open U4-A Confirm Archive Task" }),
+  ).toHaveCount(0);
+
+  // 4. Reduced motion disables transitions and animations cleanly.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const primaryBtnMotion = await page
+    .getByRole("button", { name: "Add task", exact: true })
+    .evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        transitionDuration: cs.transitionDuration,
+        animationName: cs.animationName,
+      };
+    });
+  expect(primaryBtnMotion.transitionDuration).toBe("0s");
+  expect(primaryBtnMotion.animationName).toBe("none");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+
+  // 5. Capture Desktop + Mobile screenshots and assert zero horizontal overflow at all 5 viewports.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Overview", exact: true })
+    .click();
+  await page.screenshot({ path: ".data-test/u4a-desktop.png", fullPage: true });
+
+  const menuBtn = page.getByRole("button", { name: "Open navigation" });
+  for (const vp of [
+    { width: 1440, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 768, height: 1024 },
+    { width: 390, height: 844 },
+    { width: 360, height: 800 },
+  ]) {
+    await page.setViewportSize(vp);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(1);
+    if (vp.width === 390) {
+      await page.screenshot({ path: ".data-test/u4a-mobile.png", fullPage: true });
+      await menuBtn.click();
+      await expect(
+        page.getByRole("button", { name: "Close navigation" }).first(),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(menuBtn).toBeFocused();
+    }
   }
 });

@@ -50,6 +50,7 @@ import { api, apiAll, qc, money, shortDate, today } from "../lib/api";
 import {
   Badge,
   BlockedIndicator,
+  ConfirmDialog,
   DeadlineBadge,
   Empty,
   ErrorBox,
@@ -366,6 +367,9 @@ export function Records({
     [editor, setEditor] = useState<any>(undefined),
     [detail, setDetail] = useState<any>(null),
     [action, setAction] = useState<any>(null),
+    [archiveTarget, setArchiveTarget] = useState<any>(null),
+    [archiveBusy, setArchiveBusy] = useState(false),
+    [archiveError, setArchiveError] = useState(""),
     [error, setError] = useState("");
   const base = `/events/${eventId}`;
   useEffect(() => {
@@ -1392,22 +1396,11 @@ export function Records({
                 "documents",
               ].includes(module) && (
                 <button
+                  type="button"
                   className="danger"
-                  onClick={async () => {
-                    if (
-                      !confirm(
-                        "Archive this record? It will be retained in history.",
-                      )
-                    )
-                      return;
-                    try {
-                      await api(`${base}/${module}/${detail.id}`, "DELETE");
-                      setDetail(null);
-                      notify("Record archived");
-                    } catch (e) {
-                      setError((e as Error).message);
-                      setDetail(null);
-                    }
+                  onClick={() => {
+                    setArchiveError("");
+                    setArchiveTarget(detail);
                   }}
                 >
                   Archive
@@ -1504,6 +1497,46 @@ export function Records({
           eventId={eventId}
           close={() => setAction(null)}
           save={perform}
+        />
+      )}
+      {archiveTarget && (
+        <ConfirmDialog
+          title="Archive record"
+          message={
+            <>
+              Archive{" "}
+              <strong>
+                {archiveTarget.name ||
+                  archiveTarget.title ||
+                  archiveTarget.description ||
+                  "this record"}
+              </strong>
+              ? It will be hidden from active views and retained in audit
+              history.
+            </>
+          }
+          confirmLabel="Confirm archive"
+          danger
+          busy={archiveBusy}
+          error={archiveError}
+          onCancel={() => {
+            setArchiveTarget(null);
+            setArchiveError("");
+          }}
+          onConfirm={async () => {
+            setArchiveBusy(true);
+            setArchiveError("");
+            try {
+              await api(`${base}/${module}/${archiveTarget.id}`, "DELETE");
+              setArchiveTarget(null);
+              setDetail(null);
+              notify("Record archived");
+            } catch (e) {
+              setArchiveError((e as Error).message);
+            } finally {
+              setArchiveBusy(false);
+            }
+          }}
         />
       )}
     </>

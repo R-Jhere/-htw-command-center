@@ -1,5 +1,5 @@
 import { api, qc } from "./lib/api";
-import { Badge, Empty, ErrorBox, ErrorBoundary } from "./components/ui";
+import { Badge, Empty, ErrorBox, ErrorBoundary, Toast } from "./components/ui";
 import { Dashboard } from "./features/Dashboard";
 import { Records } from "./features/Records";
 import { EventSettings, Timeline } from "./features/Settings";
@@ -27,10 +27,12 @@ import {
   Users,
   UserRound,
   CheckSquare,
+  ClipboardCheck,
   CalendarDays,
   Handshake,
   Wallet,
   Package,
+  FileSpreadsheet,
   Trophy,
   ShieldCheck,
   FolderOpen,
@@ -72,7 +74,7 @@ const navigation: {
     label: "WORKSPACE",
     items: [
       ["dashboard", "Overview", LayoutDashboard],
-      ["my-tasks", "My Tasks", CheckSquare],
+      ["my-tasks", "My Tasks", ClipboardCheck],
       ["notifications", "Notifications", Bell],
       ["announcements", "Announcements", Megaphone],
       ["actions", "Action Center", Zap],
@@ -104,27 +106,47 @@ const navigation: {
       ["documents", "Documents", FolderOpen],
       ["reports", "Reports", BarChart3],
       ["users", "Users & Permissions", KeyRound],
-      ["imports", "Spreadsheet Imports", Package],
+      ["imports", "Spreadsheet Imports", FileSpreadsheet],
       ["activity", "Activity Log", History],
     ],
   },
 ];
+function parseHashPage() {
+  const clean = location.hash.slice(1).split("?")[0].trim();
+  return clean || "dashboard";
+}
+
 function App() {
   const client = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: () => api("/auth/me") });
-  const [selectedEvent,setSelectedEvent]=useState(sessionStorage.getItem("htw_event")||"");
-  const [page, setPage] = useState(location.hash.slice(1) || "dashboard");
+  const [selectedEvent, setSelectedEvent] = useState(
+    sessionStorage.getItem("htw_event") || "",
+  );
+  const [page, setPage] = useState(parseHashPage);
   const [mobile, setMobile] = useState(false);
   const [toast, setToast] = useState("");
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
-  const [focusedAnnouncementId, setFocusedAnnouncementId] = useState<string | null>(null);
+  const [focusedAnnouncementId, setFocusedAnnouncementId] = useState<
+    string | null
+  >(null);
+  const mobileMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const wasMobileOpenRef = useRef(false);
+  const mainContentRef = useRef<HTMLElement>(null);
+
   useEffect(() => {
-    const listener = () => setPage(location.hash.slice(1) || "dashboard");
+    const listener = () => setPage(parseHashPage());
     window.addEventListener("hashchange", listener);
     return () => window.removeEventListener("hashchange", listener);
   }, []);
   useEffect(() => {
-    if (!mobile) return;
+    if (!mobile) {
+      if (wasMobileOpenRef.current) {
+        wasMobileOpenRef.current = false;
+        mobileMenuBtnRef.current?.focus();
+      }
+      return;
+    }
+    wasMobileOpenRef.current = true;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setMobile(false);
     };
@@ -132,13 +154,24 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [mobile]);
   useEffect(() => {
+    const navMatch = navigation
+      .flatMap((n) => n.items)
+      .find((i) => i[0] === page)?.[1];
+    const pageTitle = page === "profile" ? "Profile" : navMatch || "HTW Command Center";
+    document.title = `${pageTitle} · HTW Command Center`;
+  }, [page]);
+  useEffect(() => {
     if (toast) {
       const timer = setTimeout(() => setToast(""), 4500);
       return () => clearTimeout(timer);
     }
   }, [toast]);
   const go = (p: string) => {
-    location.hash = p;
+    if (parseHashPage() !== p) {
+      location.hash = p;
+    } else {
+      setPage(p);
+    }
     setMobile(false);
   };
   if (me.isLoading)
@@ -223,53 +256,91 @@ function App() {
       go(taskScope === "assigned" ? "my-tasks" : "tasks");
     }
   };
+  const knownPages = new Set([
+    ...navigation.flatMap((n) => n.items.map((i) => i[0])),
+    "profile",
+  ]);
+  const currentNavGroup = navigation.find((g) =>
+    g.items.some(([key]) => key === page),
+  );
   const title =
-    navigation.flatMap((n) => n.items).find((i) => i[0] === page)?.[1] ||
-    "Profile";
+    page === "profile"
+      ? "Profile"
+      : navigation.flatMap((n) => n.items).find((i) => i[0] === page)?.[1] ||
+        "Page not found";
   return (
     <div className="shell">
-      <aside className={"sidebar " + (mobile ? "open" : "")}>
-        <a className="brand" href="#dashboard">
-          <span className="brand-icon">
-            <Snowflake size={29} />
-          </span>
-          <span>
-            HTW<span className="brand-sub">COMMAND CENTER</span>
-          </span>
-          <span className="season">S2</span>
-        </a>
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(e) => {
+          e.preventDefault();
+          mainContentRef.current?.focus();
+        }}
+      >
+        Skip to main content
+      </a>
+      <aside className={"sidebar " + (mobile ? "open" : "")} aria-label="Workspace sidebar">
+        <div className="sidebar-head-row">
+          <a className="brand" href="#dashboard" onClick={() => setMobile(false)}>
+            <span className="brand-icon">
+              <Snowflake size={29} aria-hidden="true" />
+            </span>
+            <span>
+              HTW<span className="brand-sub">COMMAND CENTER</span>
+            </span>
+            <span className="season">S2</span>
+          </a>
+          <button
+            type="button"
+            className="icon-button sidebar-close"
+            aria-label="Close navigation"
+            onClick={() => setMobile(false)}
+          >
+            <X size={20} aria-hidden="true" />
+          </button>
+        </div>
         {me.data.memberships.length>1?<label className="event-switch">Event<select aria-label="Active event" value={membership.eventId} onChange={e=>{setSelectedEvent(e.target.value);sessionStorage.setItem("htw_event",e.target.value);go("dashboard");}}>{me.data.memberships.map((m:any)=><option key={m.eventId} value={m.eventId}>{m.event.name}</option>)}</select></label>:<div className="event-switch">
-          <span className="live-dot" />
+          <span className="live-dot" aria-hidden="true" />
           <div>
-            Hack The Winter<span>Season 2 · Internal workspace</span>
+            {membership.event?.name || "Hack The Winter"}<span>Season 2 · Internal workspace</span>
           </div>
-          <ChevronRight size={15} />
+          <ChevronRight size={15} aria-hidden="true" />
         </div>}
         <nav aria-label="Primary navigation">
-          {navigation.map((group) => (
-            <section key={group.label}>
-              <h2>{group.label}</h2>
-              {group.items
-                .filter(([key]) => allowed(key))
-                .map(([key, label, Icon]) => (
+          {navigation.map((group) => {
+            const visibleItems = group.items.filter(([key]) => allowed(key));
+            if (!visibleItems.length) return null;
+            return (
+              <section key={group.label}>
+                <h2>{group.label}</h2>
+                {visibleItems.map(([key, label, Icon]) => (
                   <button
                     key={key}
+                    type="button"
+                    aria-current={page === key ? "page" : undefined}
                     className={"nav-item " + (page === key ? "active" : "")}
                     onClick={() => go(key)}
                   >
-                    <Icon size={18} />
+                    <Icon size={18} aria-hidden="true" />
                     <span>{label}</span>
-                    {page === key && <span className="nav-square" />}
+                    {page === key && <span className="nav-square" aria-hidden="true" />}
                   </button>
                 ))}
-            </section>
-          ))}
+              </section>
+            );
+          })}
         </nav>
         <div className="sidebar-bottom">
           <div className="private-note">
-            <ShieldCheck size={16} /> Private organizer workspace
+            <ShieldCheck size={16} aria-hidden="true" /> Private organizer workspace
           </div>
-          <button className="profile" onClick={() => go("profile")}>
+          <button
+            type="button"
+            aria-current={page === "profile" ? "page" : undefined}
+            className="profile"
+            onClick={() => go("profile")}
+          >
             <ProfileAvatar
               name={me.data.user.name}
               avatarUrl={me.data.user.avatarUrl}
@@ -280,12 +351,13 @@ function App() {
               {me.data.user.name}
               <small>{membership.roles.join(", ")}</small>
             </span>
-            <Settings2 size={17} />
+            <Settings2 size={17} aria-hidden="true" />
           </button>
         </div>
       </aside>
       {mobile && (
         <button
+          type="button"
           className="scrim"
           aria-label="Close navigation"
           onClick={() => setMobile(false)}
@@ -294,20 +366,41 @@ function App() {
       <div className="workspace">
         <header className="topbar">
           <button
+            ref={mobileMenuBtnRef}
+            type="button"
             className="icon-button mobile-menu"
             aria-label="Open navigation"
             aria-expanded={mobile}
             onClick={() => setMobile(true)}
           >
-            <Menu />
+            <Menu aria-hidden="true" />
           </button>
-          <div className="breadcrumb">
-            Workspace <ChevronRight size={14} />
+          <nav className="breadcrumb" aria-label="Breadcrumb">
+            <button
+              type="button"
+              className="breadcrumb-btn"
+              onClick={() => go("dashboard")}
+            >
+              Workspace
+            </button>
+            <ChevronRight size={14} aria-hidden="true" />
+            {currentNavGroup && (
+              <>
+                <span className="breadcrumb-group">
+                  {currentNavGroup.label}
+                </span>
+                <ChevronRight
+                  size={14}
+                  className="breadcrumb-sep-group"
+                  aria-hidden="true"
+                />
+              </>
+            )}
             <strong>{title}</strong>
-          </div>
+          </nav>
           <div className="top-actions">
             <span className="internal-label">
-              <span className="live-dot" /> INTERNAL ONLY
+              <span className="live-dot" aria-hidden="true" /> INTERNAL ONLY
             </span>
             <NotificationBell
               eventId={eventId}
@@ -316,6 +409,7 @@ function App() {
               notify={notify}
             />
             <button
+              type="button"
               className="mini-avatar"
               aria-label="Profile"
               onClick={() => go("profile")}
@@ -331,7 +425,7 @@ function App() {
             </button>
           </div>
         </header>
-        <main>
+        <main id="main-content" ref={mainContentRef} tabIndex={-1}>
           <div className="page-heading">
             <div>
               <div className="eyebrow">HACK THE WINTER / SEASON 02</div>
@@ -350,13 +444,27 @@ function App() {
                   day: "numeric",
                   month: "short",
                   year: "numeric",
-                  timeZone: "Asia/Kolkata",
+                  timeZone: membership.event?.timezone || "Asia/Kolkata",
                 })}
               </span>
-              <Badge>Planning phase</Badge>
+              <Badge>{membership.event?.status || "Planning phase"}</Badge>
             </div>
           </div>
-          {!allowed(page) ? (
+          {!knownPages.has(page) ? (
+            <Empty
+              title="Page not found"
+              detail="That workspace route does not exist or may have moved."
+              action={
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => go("dashboard")}
+                >
+                  Return to Overview
+                </button>
+              }
+            />
+          ) : !allowed(page) ? (
             <Empty
               title="Access restricted"
               detail="Your role does not grant access to this section."
@@ -432,18 +540,15 @@ function App() {
           </footer>
         </main>
       </div>
-      {toast && (
-        <div className="toast" role="status">
-          <Check size={18} />
-          {toast}
-        </div>
-      )}
+      <Toast message={toast} onDismiss={() => setToast("")} />
     </div>
   );
 }
 const descriptions: Record<string, string> = {
+  "my-tasks": "Focused personal queue prioritized by deadline, dependency blocks, and urgency.",
   notifications: "Task updates, deadline reminders, and organizer broadcasts in one inbox.",
   announcements: "Verified updates published across the event or targeted departments.",
+  profile: "Manage your organizer display details, avatar, institutional verification, and alerts.",
   actions: "The next steps that need your attention.",
   departments: "Clear ownership. Strong teams. No loose ends.",
   volunteers: "The people who make it all possible.",

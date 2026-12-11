@@ -16,7 +16,14 @@ import {
   Unlock,
 } from "lucide-react";
 import { api } from "../lib/api";
-import { Badge, Empty, ErrorBox } from "../components/ui";
+import {
+  Badge,
+  Empty,
+  ErrorBox,
+  Pagination,
+  Skeleton,
+  Tabs,
+} from "../components/ui";
 
 export function formatRelativeTime(input: string | Date): string {
   const ts = new Date(input).getTime();
@@ -463,23 +470,15 @@ export function NotificationsPage({
     <div className="notif-center-stack">
       <section className="panel">
         <div className="notif-center-toolbar">
-          <div className="tabs inset" role="tablist" aria-label="Notification filters">
-            {tabs.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={category === tab.key}
-                className={category === tab.key ? "selected" : ""}
-                onClick={() => {
-                  setCategory(tab.key);
-                  setPage(1);
-                }}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            tabs={tabs}
+            active={category}
+            onChange={(key) => {
+              setCategory(key as CategoryTab);
+              setPage(1);
+            }}
+            ariaLabel="Notification filters"
+          />
           <div className="detail-actions">
             <button
               type="button"
@@ -511,7 +510,7 @@ export function NotificationsPage({
         )}
 
         {listQuery.isLoading ? (
-          <div className="skeleton">Loading notification center…</div>
+          <Skeleton label="Loading notification center…" lines={4} />
         ) : listQuery.error ? (
           <ErrorBox error={listQuery.error} />
         ) : !items.length ? (
@@ -592,27 +591,13 @@ export function NotificationsPage({
               })}
             </div>
             {total > 25 && (
-              <div className="pager">
-                <span>
-                  Page {page} · {total} notifications
-                </span>
-                <div>
-                  <button
-                    type="button"
-                    disabled={page <= 1}
-                    onClick={() => setPage((p) => p - 1)}
-                  >
-                    Previous
-                  </button>
-                  <button
-                    type="button"
-                    disabled={page * 25 >= total}
-                    onClick={() => setPage((p) => p + 1)}
-                  >
-                    Next
-                  </button>
-                </div>
-              </div>
+              <Pagination
+                page={page}
+                limit={25}
+                total={total}
+                itemLabel="notifications"
+                onPageChange={setPage}
+              />
             )}
           </>
         )}

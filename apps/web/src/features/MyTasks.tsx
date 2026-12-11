@@ -15,6 +15,8 @@ import {
   ErrorBox,
   Modal,
   PriorityBadge,
+  Skeleton,
+  Tabs,
 } from "../components/ui";
 import { PanelTitle } from "./Dashboard";
 import { FormModal, f, fieldSets, display } from "./Records";
@@ -159,22 +161,16 @@ export function MyTasks({
           subtitle="Track urgent, due-today, due-soon, overdue, blocked, and completed tasks assigned to you."
         />
 
-        <div className="tabs inset my-task-tabs" role="tablist" aria-label="My task views">
-          {presets.map((p) => (
-            <button
-              key={p.key}
-              role="tab"
-              aria-selected={preset === p.key}
-              className={preset === p.key ? "selected" : ""}
-              onClick={() => {
-                setPreset(p.key);
-                setPage(1);
-              }}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
+        <Tabs
+          tabs={presets}
+          active={preset}
+          onChange={(key) => {
+            setPreset(key as PresetKey);
+            setPage(1);
+          }}
+          ariaLabel="My task views"
+          className="my-task-tabs"
+        />
 
         <div className="table-toolbar">
           <div className="search">
@@ -241,7 +237,7 @@ export function MyTasks({
         <ErrorBox error={q.error || error} />
 
         {q.isLoading ? (
-          <div className="skeleton">Loading your tasks…</div>
+          <Skeleton label="Loading your tasks…" lines={4} />
         ) : items.length === 0 ? (
           <Empty
             title="No matching assigned tasks"

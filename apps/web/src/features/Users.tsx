@@ -10,7 +10,7 @@ import {
   type Permission,
 } from "../../../../packages/shared/domain";
 import { api, apiAll, qc } from "../lib/api";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+import { Badge, ConfirmDialog, Empty, ErrorBox, Modal } from "../components/ui";
 import { PanelTitle } from "./Dashboard";
 import { ProfileAvatar } from "./Profile";
 export { Profile } from "./Profile";
@@ -593,6 +593,8 @@ export function UserManagement({
   >("All");
   const [actionError, setActionError] = useState("");
   const [revokingId, setRevokingId] = useState("");
+  const [revokeTarget, setRevokeTarget] = useState<any>(null);
+  const [revokeError, setRevokeError] = useState("");
   const [resendingId, setResendingId] = useState("");
 
   const customRoles = rolesQuery.data?.items || [];
@@ -974,34 +976,15 @@ export function UserManagement({
                             )}
                             {isPending && (
                               <button
+                                type="button"
                                 className="danger"
                                 disabled={
                                   revokingId === inv.id || resendingId === inv.id
                                 }
-                                onClick={async () => {
-                                  if (
-                                    !confirm(
-                                      `Revoke the pending ${inv.kind} link for ${inv.email}?`,
-                                    )
-                                  )
-                                    return;
+                                onClick={() => {
                                   setActionError("");
-                                  setRevokingId(inv.id);
-                                  try {
-                                    await api(
-                                      `/events/${eventId}/invitations/${inv.id}/revoke`,
-                                      "POST",
-                                      {},
-                                    );
-                                    await qc.invalidateQueries({
-                                      queryKey: ["event", eventId, "invitations"],
-                                    });
-                                    notify("Invitation revoked");
-                                  } catch (err) {
-                                    setActionError((err as Error).message);
-                                  } finally {
-                                    setRevokingId("");
-                                  }
+                                  setRevokeError("");
+                                  setRevokeTarget(inv);
                                 }}
                               >
                                 {revokingId === inv.id
@@ -1096,6 +1079,46 @@ export function UserManagement({
             </p>
           )}
         </Modal>
+      )}
+      {revokeTarget && (
+        <ConfirmDialog
+          title="Revoke pending link"
+          message={
+            <>
+              Revoke the pending {revokeTarget.kind} link for{" "}
+              <strong>{revokeTarget.email}</strong>? The link will stop working
+              immediately.
+            </>
+          }
+          confirmLabel="Confirm revoke"
+          danger
+          busy={revokingId === revokeTarget.id}
+          error={revokeError}
+          onCancel={() => {
+            setRevokeTarget(null);
+            setRevokeError("");
+          }}
+          onConfirm={async () => {
+            setRevokeError("");
+            setRevokingId(revokeTarget.id);
+            try {
+              await api(
+                `/events/${eventId}/invitations/${revokeTarget.id}/revoke`,
+                "POST",
+                {},
+              );
+              await qc.invalidateQueries({
+                queryKey: ["event", eventId, "invitations"],
+              });
+              setRevokeTarget(null);
+              notify("Invitation revoked");
+            } catch (err) {
+              setRevokeError((err as Error).message);
+            } finally {
+              setRevokingId("");
+            }
+          }}
+        />
       )}
     </>
   );
