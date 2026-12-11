@@ -1583,6 +1583,7 @@ router.get(
           ? { departmentIds: { hasSome: req.access!.departmentIds } }
           : {}),
       },
+      orderBy: { user: { name: "asc" } },
       select: { user: { select: { id: true, name: true, status: true } } },
     });
     res.json({

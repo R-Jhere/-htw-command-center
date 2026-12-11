@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 
 function makeRealPng(width: number, height: number): Buffer {
@@ -247,9 +247,10 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
 test("manages spreadsheet import preview, confirmation, batch history, and safe rollback", async ({
   page,
 }) => {
-  test.skip(!existsSync("docs/source-workbook.json"), "Requires workbook snapshot");
   const auth = credentials();
-  const snapshot = JSON.parse(readFileSync("docs/source-workbook.json", "utf8"));
+  const snapshot = JSON.parse(
+    readFileSync(".data-test/synthetic-workbook.json", "utf8"),
+  );
   snapshot.sheets.Departments.values[3][2] = `E2E import ${Date.now()}`;
 
   await page.getByRole("button", { name: "Spreadsheet Imports", exact: true }).click();
@@ -514,11 +515,15 @@ test("prevents horizontal overflow across all viewports, keeps KPI cards and sid
   // 2. Native file input resets after Clear so selecting the same snapshot file works immediately
   await page.getByLabel("Active event").selectOption(credentials().sandboxEventId);
   await page.getByRole("button", { name: "Spreadsheet Imports", exact: true }).click();
-  await page.getByLabel("Workbook snapshot file").setInputFiles("docs/source-workbook.json");
+  await page
+    .getByLabel("Workbook snapshot file")
+    .setInputFiles(".data-test/synthetic-workbook.json");
   await expect(page.getByText("Selected file:")).toBeVisible();
   await page.getByRole("button", { name: "Clear", exact: true }).click();
   await expect(page.getByText("Selected file:")).toHaveCount(0);
-  await page.getByLabel("Workbook snapshot file").setInputFiles("docs/source-workbook.json");
+  await page
+    .getByLabel("Workbook snapshot file")
+    .setInputFiles(".data-test/synthetic-workbook.json");
   await page.getByRole("button", { name: "Preview import" }).click();
   await expect(page.getByRole("dialog").getByText("Additions: 66")).toBeVisible();
   await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
@@ -747,7 +752,7 @@ test("supports task priorities, My Tasks views, deadline/blocked warnings, combi
   dlg = page.getByRole("dialog");
   await dlg.getByLabel("Task title").fill("E2E Critical Power Check");
   await dlg.getByLabel("Priority", { exact: true }).selectOption("Critical");
-  await dlg.getByLabel("Assigned account").selectOption({ index: 1 });
+  await dlg.getByLabel("Assigned account").selectOption(credentials().userId);
   await dlg.getByLabel("Fixed deadline").fill("2020-02-02");
   await dlg.getByRole("button", { name: "Save changes" }).click();
   await expect(dlg).not.toBeVisible();
