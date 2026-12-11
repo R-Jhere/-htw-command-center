@@ -187,7 +187,7 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
     .getByRole("button", { name: "Users & Permissions", exact: true })
     .click();
 
-  await page.getByRole("button", { name: /Custom Roles/ }).click();
+  await page.getByRole("tab", { name: /Custom Roles/ }).click();
   await page.getByRole("button", { name: "Create custom role" }).click();
   const roleDialog = page.getByRole("dialog");
   await roleDialog.getByLabel("Role name").fill("Hospitality Lead");
@@ -198,7 +198,7 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
   await expect(roleDialog).not.toBeVisible();
   await expect(page.getByText("Hospitality Lead")).toBeVisible();
 
-  await page.getByRole("button", { name: /Members/ }).click();
+  await page.getByRole("tab", { name: /Members/ }).click();
   const memberRow = page.locator("tr", { hasText: "Invited test lead" });
   await memberRow.getByRole("button", { name: "Manage" }).click();
   const memberDialog = page.getByRole("dialog");
@@ -237,7 +237,7 @@ test("manages custom roles, preserves them on user edit, and revokes invitations
   await page.getByRole("button", { name: "Close dialog" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
 
-  await page.getByRole("button", { name: /Invitations/ }).click();
+  await page.getByRole("tab", { name: /Invitations/ }).click();
   const row = page.locator("tr", { hasText: revEmail });
   await expect(row).toBeVisible();
   await row.getByRole("button", { name: "Revoke" }).click();
@@ -333,12 +333,12 @@ test("displays financial KPIs, Recharts analytics, budget variance columns, and 
   await expect(page.getByRole("columnheader", { name: "Remaining" })).toBeVisible();
   await expect(page.getByRole("columnheader", { name: "Variance" })).toBeVisible();
 
-  await page.getByRole("button", { name: "Actual expenses", exact: true }).click();
+  await page.getByRole("tab", { name: "Actual expenses", exact: true }).click();
   const expenseStatus = page.getByLabel("Filter status");
   await expect(expenseStatus.locator("option", { hasText: "Paid" })).toHaveCount(1);
   await expect(expenseStatus.locator("option", { hasText: "Pending" })).toHaveCount(0);
 
-  await page.getByRole("button", { name: "Funding sources", exact: true }).click();
+  await page.getByRole("tab", { name: "Funding sources", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Add funding source", exact: true }),
   ).toBeVisible();
@@ -501,7 +501,7 @@ test("prevents horizontal overflow across all viewports, keeps KPI cards and sid
   test.setTimeout(60000);
   // 1. Client-side required relationship select validation (Budget category on Add expense)
   await page.getByRole("button", { name: "Budget & Expenses", exact: true }).click();
-  await page.getByRole("button", { name: "Actual expenses", exact: true }).click();
+  await page.getByRole("tab", { name: "Actual expenses", exact: true }).click();
   await page.getByRole("button", { name: "Add expense", exact: true }).click();
   const expDialog = page.getByRole("dialog");
   await expect(expDialog.getByLabel("Budget category")).toHaveAttribute("required", "");
@@ -674,7 +674,7 @@ test("supports institutional invitation onboarding, resend, invalid-link UX, and
   ).toBeVisible();
   await page.getByRole("button", { name: "Close dialog" }).click();
 
-  await page.getByRole("button", { name: /Invitations/ }).click();
+  await page.getByRole("tab", { name: /Invitations/ }).click();
   const invRow = page.locator("tr", { hasText: instInviteEmail });
   await expect(invRow).toBeVisible();
   await expect(invRow.getByText("Pending", { exact: true })).toBeVisible();
@@ -771,7 +771,7 @@ test("supports task priorities, My Tasks views, deadline/blocked warnings, combi
   await page.getByLabel("Filter priority").selectOption("Critical");
   await page.getByRole("button", { name: "Needs attention" }).click();
   await expect(page.getByRole("button", { name: "Open E2E Critical Power Check" })).toBeVisible();
-  await page.getByRole("button", { name: "Board", exact: true }).click();
+  await page.getByRole("tab", { name: "Board", exact: true }).click();
   await expect(page.locator(".kanban-card", { hasText: "E2E Critical Power Check" })).toBeVisible();
 
   // 2. My Tasks navigation, presets, Critical+Blocked warning, and prerequisite navigation.
@@ -1149,6 +1149,165 @@ test("supports U4-A navigation shell, ConfirmDialog archive, keyboard focus, red
       ).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(menuBtn).toBeFocused();
+    }
+  }
+});
+
+test("supports U4-B daily workflows: My Tasks CTA, filter persistence, text-owner discovery, Dashboard/Timeline task deep-links, Users search, and responsive screenshots", async ({
+  page,
+}) => {
+  // 1. My Tasks -> Task Tracker CTA when Super Admin has no directly assigned tasks, or verify My Tasks loads cleanly.
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "My Tasks", exact: true })
+    .click();
+  await expect(page.getByRole("heading", { name: "My Tasks", exact: true })).toBeVisible();
+  const openTrackerCta = page.getByRole("button", { name: "Open Task Tracker" });
+  if (await openTrackerCta.isVisible()) {
+    await openTrackerCta.click();
+  } else {
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("button", { name: "Task Tracker", exact: true })
+      .click();
+  }
+  await expect(
+    page.getByRole("heading", { name: "Task Tracker", exact: true }),
+  ).toBeVisible();
+
+  // 2. Create a Critical task with a text-only imported-style ownerLabel (no assignedUserId) to test discovery & Dashboard/Timeline deep-links.
+  const u4bTaskTitle = "U4-B Stage Power Check";
+  await page.getByRole("button", { name: "Add task", exact: true }).click();
+  const dlg = page.getByRole("dialog");
+  await dlg.getByLabel("Task title").fill(u4bTaskTitle);
+  await dlg.getByLabel("Priority", { exact: true }).selectOption("Critical");
+  await dlg.getByLabel("Owner / responsibility").fill("Stage Lead Text Only");
+  await dlg.getByLabel("Fixed deadline").fill("2027-02-20");
+  await dlg.getByRole("button", { name: "Save changes" }).click();
+  await expect(dlg).not.toBeVisible();
+
+  // Verify text-owner hint and Assign organizer quick action in detail modal.
+  await expect(page.getByText("Text owner · assign account").first()).toBeVisible();
+  await page.getByRole("button", { name: `Open ${u4bTaskTitle}` }).click();
+  const detailDlg = page.getByRole("dialog", { name: u4bTaskTitle });
+  await expect(
+    detailDlg.getByText(/Currently attributed to imported text owner/i),
+  ).toBeVisible();
+  await expect(
+    detailDlg.getByRole("button", { name: "Assign organizer" }),
+  ).toBeVisible();
+  await detailDlg.getByRole("button", { name: "Close dialog" }).click();
+
+  // 3. Task Tracker filter persistence across route switches.
+  await page.getByLabel("Filter priority").selectOption("Critical");
+  await page.getByLabel("Search records").fill("U4-B Stage Power");
+  await expect(page.getByText(u4bTaskTitle)).toBeVisible();
+
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Overview", exact: true })
+    .click();
+  await expect(page.getByRole("heading", { name: "Mission control." })).toBeVisible();
+
+  // 4. Overview -> TaskPanel deep link opens the task detail modal directly on Task Tracker, preserving filters.
+  await page.getByRole("button", { name: new RegExp(u4bTaskTitle) }).first().click();
+  await expect(page.getByRole("dialog", { name: u4bTaskTitle })).toBeVisible();
+  await page.getByRole("dialog", { name: u4bTaskTitle }).getByRole("button", { name: "Close dialog" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Task Tracker", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Filter priority")).toHaveValue("Critical");
+  await expect(page.getByLabel("Search records")).toHaveValue("U4-B Stage Power");
+  await page.getByRole("button", { name: "Reset filters" }).click();
+  await expect(page.getByLabel("Filter priority")).toHaveValue("");
+
+  // Capture desktop Task Tracker screenshot.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({ path: ".data-test/u4b-desktop-tasks.png", fullPage: true });
+
+  // 5. Departments staffing ratio & Volunteers department column.
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Departments", exact: true })
+    .click();
+  await expect(page.getByRole("columnheader", { name: "Staffing" })).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Volunteers", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Add volunteer", exact: true }).click();
+  const volDlg = page.getByRole("dialog");
+  await volDlg.getByLabel("Full name").fill("U4-B Volunteer Fixture");
+  await volDlg.getByRole("button", { name: "Save changes" }).click();
+  await expect(volDlg).not.toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "Departments" })).toBeVisible();
+  await expect(page.getByText("U4-B Volunteer Fixture")).toBeVisible();
+
+  // 6. Action Center quick jump & Timeline milestone priority + click-to-open.
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Action Center", exact: true })
+    .click();
+  await expect(page.getByRole("button", { name: "Open My Tasks" })).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Timeline", exact: true })
+    .click();
+  await expect(page.getByRole("tab", { name: "Milestones" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.getByRole("button", { name: new RegExp(u4bTaskTitle) }).first().click();
+  await expect(page.getByRole("dialog", { name: u4bTaskTitle })).toBeVisible();
+  await page.getByRole("dialog", { name: u4bTaskTitle }).getByRole("button", { name: "Close dialog" }).click();
+
+  // 7. Users search + Announcements empty-department guard.
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Users & Permissions", exact: true })
+    .click();
+  await page.getByLabel("Search members").fill("definitely-missing-organizer");
+  await expect(page.getByText("No matching organizers")).toBeVisible();
+  await page.getByRole("button", { name: "Clear search" }).click();
+
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Announcements", exact: true })
+    .click();
+  await page.getByRole("button", { name: "New announcement" }).click();
+  const composerDlg = page.getByRole("dialog", { name: "New announcement draft" });
+  await composerDlg.getByLabel("Announcement title").fill("Dept Validation Check");
+  await composerDlg.getByLabel("Audience scope").selectOption("departments");
+  for (const box of await composerDlg.locator('input[type="checkbox"]').all()) {
+    if (await box.isChecked()) await box.uncheck();
+  }
+  await composerDlg.getByLabel("Message").fill("Should require at least one department.");
+  await composerDlg.getByRole("button", { name: "Save draft" }).click();
+  await expect(
+    composerDlg.getByText(/Select at least one target department/i),
+  ).toBeVisible();
+  await composerDlg.getByRole("button", { name: "Cancel" }).click();
+
+  // 8. Responsive overflow checks across all 5 audit viewports + mobile Timeline screenshot.
+  await page
+    .getByRole("navigation", { name: "Primary navigation" })
+    .getByRole("button", { name: "Timeline", exact: true })
+    .click();
+  for (const vp of [
+    { width: 1440, height: 900 },
+    { width: 1366, height: 768 },
+    { width: 768, height: 1024 },
+    { width: 390, height: 844 },
+    { width: 360, height: 800 },
+  ]) {
+    await page.setViewportSize(vp);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(1);
+    if (vp.width === 390) {
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: ".data-test/u4b-mobile-timeline.png", fullPage: true });
     }
   }
 });

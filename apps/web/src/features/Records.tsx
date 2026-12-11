@@ -50,12 +50,16 @@ import { api, apiAll, qc, money, shortDate, today } from "../lib/api";
 import {
   Badge,
   BlockedIndicator,
+  Button,
   ConfirmDialog,
   DeadlineBadge,
   Empty,
   ErrorBox,
   Modal,
+  Pagination,
   PriorityBadge,
+  Skeleton,
+  Tabs,
 } from "../components/ui";
 import {
   BudgetFinanceOverview,
@@ -224,12 +228,13 @@ export const columns: Record<string, [string, string][]> = {
   departments: [
     ["name", "Department"],
     ["leadName", "Lead"],
-    ["plannedSlots", "Planned slots"],
+    ["staffingDisplay", "Staffing"],
     ["status", "Status"],
   ],
   volunteers: [
     ["name", "Volunteer"],
     ["email", "Email"],
+    ["departmentsDisplay", "Departments"],
     ["status", "Status"],
     ["briefingStatus", "Briefing"],
     ["checkInStatus", "Check-in"],
@@ -317,6 +322,43 @@ export function display(value: any, key: string) {
     });
   return String(value);
 }
+type StoredRecordFilters = {
+  query?: string;
+  status?: string;
+  sortBy?: string;
+  view?: string;
+  departmentFilter?: string;
+  priorityFilter?: string;
+  assigneeFilter?: string;
+  dueClassFilter?: string;
+  blockedFilter?: string;
+  importantOnly?: boolean;
+  dueFrom?: string;
+  dueTo?: string;
+};
+function readStoredFilters(
+  eventId: string,
+  module: string,
+): StoredRecordFilters {
+  try {
+    const raw = sessionStorage.getItem(`htw_rec_${eventId}_${module}`);
+    return raw ? (JSON.parse(raw) as StoredRecordFilters) : {};
+  } catch {
+    return {};
+  }
+}
+function writeStoredFilters(
+  eventId: string,
+  module: string,
+  filters: StoredRecordFilters,
+) {
+  try {
+    sessionStorage.setItem(
+      `htw_rec_${eventId}_${module}`,
+      JSON.stringify(filters),
+    );
+  } catch {}
+}
 export function Records({
   module: baseModule,
   eventId,
@@ -335,14 +377,27 @@ export function Records({
   const group = baseModule === "budget" ? ["budget","expenses","funding","vendors"] : baseModule === "sponsors" ? ["sponsors","packages"] : [baseModule];
   const [sub,setSub]=useState(group.find(m=>scope(access,m,"view"))||group[0]);
   const module=group.length>1?sub:baseModule;
-  const [departmentFilter, setDepartmentFilter] = useState("");
-  const [priorityFilter, setPriorityFilter] = useState("");
-  const [assigneeFilter, setAssigneeFilter] = useState("");
-  const [dueClassFilter, setDueClassFilter] = useState("");
-  const [blockedFilter, setBlockedFilter] = useState("");
-  const [importantOnly, setImportantOnly] = useState(false);
-  const [dueFrom, setDueFrom] = useState("");
-  const [dueTo, setDueTo] = useState("");
+  const initialFilters = readStoredFilters(eventId, module);
+  const [departmentFilter, setDepartmentFilter] = useState(
+    initialFilters.departmentFilter || "",
+  );
+  const [priorityFilter, setPriorityFilter] = useState(
+    initialFilters.priorityFilter || "",
+  );
+  const [assigneeFilter, setAssigneeFilter] = useState(
+    initialFilters.assigneeFilter || "",
+  );
+  const [dueClassFilter, setDueClassFilter] = useState(
+    initialFilters.dueClassFilter || "",
+  );
+  const [blockedFilter, setBlockedFilter] = useState(
+    initialFilters.blockedFilter || "",
+  );
+  const [importantOnly, setImportantOnly] = useState(
+    Boolean(initialFilters.importantOnly),
+  );
+  const [dueFrom, setDueFrom] = useState(initialFilters.dueFrom || "");
+  const [dueTo, setDueTo] = useState(initialFilters.dueTo || "");
   const departmentsQuery = useQuery({
     queryKey: ["event", eventId, "filterDepartments"],
     queryFn: () => apiAll(`/events/${eventId}/departments`),
@@ -359,11 +414,11 @@ export function Records({
         ["all", "department"].includes(String(scope(access, m, "edit"))),
       ),
   });
-  const [query, setQuery] = useState(""),
-    [status, setStatus] = useState("All statuses"),
-    [sortBy, setSortBy] = useState("default"),
+  const [query, setQuery] = useState(initialFilters.query || ""),
+    [status, setStatus] = useState(initialFilters.status || "All statuses"),
+    [sortBy, setSortBy] = useState(initialFilters.sortBy || "default"),
     [page, setPage] = useState(1),
-    [view, setView] = useState("Table"),
+    [view, setView] = useState(initialFilters.view || "Table"),
     [editor, setEditor] = useState<any>(undefined),
     [detail, setDetail] = useState<any>(null),
     [action, setAction] = useState<any>(null),
@@ -371,6 +426,37 @@ export function Records({
     [archiveBusy, setArchiveBusy] = useState(false),
     [archiveError, setArchiveError] = useState(""),
     [error, setError] = useState("");
+  useEffect(() => {
+    writeStoredFilters(eventId, module, {
+      query,
+      status,
+      sortBy,
+      view,
+      departmentFilter,
+      priorityFilter,
+      assigneeFilter,
+      dueClassFilter,
+      blockedFilter,
+      importantOnly,
+      dueFrom,
+      dueTo,
+    });
+  }, [
+    eventId,
+    module,
+    query,
+    status,
+    sortBy,
+    view,
+    departmentFilter,
+    priorityFilter,
+    assigneeFilter,
+    dueClassFilter,
+    blockedFilter,
+    importantOnly,
+    dueFrom,
+    dueTo,
+  ]);
   const base = `/events/${eventId}`;
   useEffect(() => {
     if (module !== "tasks" || !focusedRecordId) return;
@@ -455,6 +541,21 @@ export function Records({
         priority: normalizeTaskPriority(r.priority),
         departmentName: r.departmentName || r.department?.name || "",
         assigneeDisplay: r.assigneeName || r.ownerLabel || "",
+        isTextOnlyOwner: Boolean(!r.assignedUserId && r.ownerLabel),
+      };
+    if (module === "departments")
+      return {
+        ...r,
+        staffingDisplay: `${r.assignments?.length ?? 0} / ${r.plannedSlots ?? 0} filled`,
+      };
+    if (module === "volunteers")
+      return {
+        ...r,
+        departmentsDisplay:
+          (r.assignments || [])
+            .map((a: any) => a.department?.name)
+            .filter(Boolean)
+            .join(", ") || "Unassigned",
       };
     if (module === "inventory") return { ...r, ...inventoryTotals(r) };
     if (module === "budget") return { ...r, ...budgetSummaries[idx] };
@@ -596,26 +697,33 @@ export function Records({
     defaults: any = {},
   ) => setAction({ title, endpoint, fields, defaults });
   return (
-    <>
+    <div className="phase-entrance">
       {group.length > 1 && (
-        <div className="tabs">
-          {group
+        <Tabs
+          ariaLabel="Section tabs"
+          inset={false}
+          tabs={group
             .filter((m) => scope(access, m, "view"))
-            .map((m) => (
-              <button
-                className={sub === m ? "selected" : ""}
-                onClick={() => {
-                  setSub(m);
-                  setPage(1);
-                  setStatus("All statuses");
-                  setSortBy("default");
-                }}
-                key={m}
-              >
-                {{budget:"Budget plan",expenses:"Actual expenses",funding:"Funding sources",vendors:"Vendors",sponsors:"Sponsor pipeline",packages:"Package targets"}[m]}
-              </button>
-            ))}
-        </div>
+            .map((m) => ({
+              key: m,
+              label:
+                {
+                  budget: "Budget plan",
+                  expenses: "Actual expenses",
+                  funding: "Funding sources",
+                  vendors: "Vendors",
+                  sponsors: "Sponsor pipeline",
+                  packages: "Package targets",
+                }[m] || m,
+            }))}
+          active={sub}
+          onChange={(m) => {
+            setSub(m);
+            setPage(1);
+            setStatus("All statuses");
+            setSortBy("default");
+          }}
+        />
       )}
       {baseModule === "budget" && (
         <BudgetFinanceOverview
@@ -810,20 +918,18 @@ export function Records({
         </div>
         {module === "tasks" && (
           <div className="task-extra-filters">
-            <div className="tabs inset">
-              {["Table", "Board", "My tasks"].map((v) => (
-                <button
-                  key={v}
-                  className={view === v ? "selected" : ""}
-                  onClick={() => {
-                    setView(v);
-                    setPage(1);
-                  }}
-                >
-                  {v}
-                </button>
-              ))}
-            </div>
+            <Tabs
+              ariaLabel="Task view"
+              tabs={["Table", "Board", "My tasks"].map((v) => ({
+                key: v,
+                label: v,
+              }))}
+              active={view}
+              onChange={(v) => {
+                setView(v);
+                setPage(1);
+              }}
+            />
             <div className="task-date-range">
               <label>
                 Due from
@@ -884,7 +990,7 @@ export function Records({
         )}
         <ErrorBox error={q.error || error} />
         {q.isLoading ? (
-          <div className="skeleton">Loading records…</div>
+          <Skeleton label="Loading records…" lines={5} />
         ) : items.length === 0 ? (
           <Empty
             title={
@@ -949,6 +1055,7 @@ export function Records({
                         <small>
                           {shortDate(t.deadline)} · {t.departmentName || t.phase} ·{" "}
                           {t.assigneeDisplay || "Unassigned"}
+                          {t.isTextOnlyOwner ? " (text owner)" : ""}
                         </small>
                       </button>
                     );
@@ -1007,6 +1114,19 @@ export function Records({
                                 dueLabel={r.dueLabel}
                               />
                             </div>
+                          ) : module === "tasks" && key === "assigneeDisplay" ? (
+                            <div>
+                              <span>
+                                {r.assigneeDisplay || (
+                                  <span className="muted">Unassigned</span>
+                                )}
+                              </span>
+                              {r.isTextOnlyOwner && (
+                                <span className="text-owner-hint">
+                                  Text owner · assign account
+                                </span>
+                              )}
+                            </div>
                           ) : (
                             display(r[key], key)
                           )}
@@ -1015,6 +1135,7 @@ export function Records({
                       {module !== "activity" && (
                         <td>
                           <button
+                            type="button"
                             className="row-open"
                             aria-label={
                               "Open " + (r.name || r.title || r.description)
@@ -1032,23 +1153,13 @@ export function Records({
             </table>
           </div>
         )}
-        <div className="table-footer">
-          <span>
-            {q.data?.total ?? items.length} records{" "}
-            <span className="muted">· Page {page}</span>
-          </span>
-          <div>
-            <button disabled={page === 1} onClick={() => setPage((p) => p - 1)}>
-              Previous
-            </button>
-            <button
-              disabled={page * 50 >= (q.data?.total || 0)}
-              onClick={() => setPage((p) => p + 1)}
-            >
-              Next
-            </button>
-          </div>
-        </div>
+        <Pagination
+          page={page}
+          limit={50}
+          total={q.data?.total ?? items.length}
+          itemLabel="records"
+          onPageChange={setPage}
+        />
       </section>
       {editor !== undefined &&
         (module === "documents" && !editor ? (
@@ -1130,7 +1241,7 @@ export function Records({
               }
             }}
           />
-            <div className="detail-meta">
+          <div className="detail-meta">
             {detail.priority && <PriorityBadge priority={detail.priority} />}
             {detail.status && <Badge>{detail.status}</Badge>}
             {module === "tasks" && detail.classification && (
@@ -1145,6 +1256,22 @@ export function Records({
               </span>
             )}
           </div>
+          {module === "tasks" && !detail.assignedUserId && detail.ownerLabel && (
+            <div className="notice" role="status">
+              <AlertTriangle size={17} aria-hidden={true} />
+              <span>
+                Currently attributed to imported text owner{" "}
+                <strong>{detail.ownerLabel}</strong> with no linked organizer
+                account.
+                {canEdit &&
+                !["assigned", "own"].includes(
+                  String(scope(access, "tasks", "edit")),
+                )
+                  ? " Assign an organizer account to surface this task in their My Tasks queue."
+                  : ""}
+              </span>
+            </div>
+          )}
           <dl className="details">
             {(columns[module] || []).map(([key, label]) => (
               <div key={key}>
@@ -1163,16 +1290,33 @@ export function Records({
           </dl>
           <div className="detail-actions">
             {canEdit && (
-              <button
-                className="primary"
+              <Button
+                variant="primary"
                 onClick={() => {
                   setEditor(detail);
                   setDetail(null);
                 }}
               >
                 Edit record
-              </button>
+              </Button>
             )}
+            {module === "tasks" &&
+              canEdit &&
+              !detail.assignedUserId &&
+              detail.ownerLabel &&
+              !["assigned", "own"].includes(
+                String(scope(access, "tasks", "edit")),
+              ) && (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setEditor(detail);
+                    setDetail(null);
+                  }}
+                >
+                  Assign organizer
+                </Button>
+              )}
             {module === "documents" && (
               <a
                 className="button primary"
@@ -1539,7 +1683,7 @@ export function Records({
           }}
         />
       )}
-    </>
+    </div>
   );
 }
 export function FormModal({
@@ -1789,12 +1933,17 @@ export function FormModal({
         </div>
         <ErrorBox error={error} />
         <div className="form-actions">
-          <button type="button" onClick={close}>
+          <Button type="button" variant="secondary" onClick={close}>
             Cancel
-          </button>
-          <button className="primary" disabled={busy}>
-            {busy ? "Saving…" : "Save changes"}
-          </button>
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            loading={busy}
+            busyLabel="Saving…"
+          >
+            Save changes
+          </Button>
         </div>
       </form>
     </Modal>

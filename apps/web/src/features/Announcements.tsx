@@ -14,7 +14,16 @@ import {
   scope,
 } from "../../../../packages/shared/domain";
 import { api, apiAll } from "../lib/api";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Empty,
+  ErrorBox,
+  Modal,
+  Skeleton,
+  Tabs,
+} from "../components/ui";
 import { formatRelativeTime } from "./Notifications";
 
 type StatusTab = "all" | "Published" | "Draft" | "Archived";
@@ -200,7 +209,7 @@ export function AnnouncementsPage({
   const items = listQuery.data?.items || [];
 
   return (
-    <>
+    <div className="phase-entrance">
       <div className="notice">
         <Megaphone size={18} aria-hidden="true" />
         Broadcast verified updates across the whole event or targeted
@@ -210,22 +219,17 @@ export function AnnouncementsPage({
       <section className="panel">
         <div className="notif-center-toolbar">
           {canFilterDrafts ? (
-            <div className="tabs inset" role="tablist" aria-label="Announcement status">
-              {(["all", "Published", "Draft", "Archived"] as StatusTab[]).map(
-                (t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    role="tab"
-                    aria-selected={statusTab === t}
-                    className={statusTab === t ? "selected" : ""}
-                    onClick={() => setStatusTab(t)}
-                  >
-                    {t === "all" ? "All" : t}
-                  </button>
-                ),
+            <Tabs
+              ariaLabel="Announcement status"
+              tabs={(["all", "Published", "Draft", "Archived"] as StatusTab[]).map(
+                (t) => ({
+                  key: t,
+                  label: t === "all" ? "All" : t,
+                }),
               )}
-            </div>
+              active={statusTab}
+              onChange={(key) => setStatusTab(key as StatusTab)}
+            />
           ) : (
             <div>
               <h3>Published announcements</h3>
@@ -234,21 +238,17 @@ export function AnnouncementsPage({
           )}
 
           {canCreateDept && (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => openComposer()}
-            >
+            <Button variant="primary" onClick={() => openComposer()}>
               <Plus size={16} aria-hidden="true" />
               New announcement
-            </button>
+            </Button>
           )}
         </div>
 
         <ErrorBox error={formError} />
 
         {listQuery.isLoading ? (
-          <div className="skeleton">Loading announcements…</div>
+          <Skeleton label="Loading announcements…" lines={4} />
         ) : listQuery.error ? (
           <ErrorBox error={listQuery.error} />
         ) : !items.length ? (
@@ -438,6 +438,15 @@ export function AnnouncementsPage({
             onSubmit={(e) => {
               e.preventDefault();
               setFormError("");
+              if (
+                audienceType === "departments" &&
+                targetDepartmentIds.length === 0
+              ) {
+                setFormError(
+                  "Select at least one target department for department-scoped announcements.",
+                );
+                return;
+              }
               saveDraft.mutate();
             }}
           >
@@ -514,99 +523,82 @@ export function AnnouncementsPage({
               />
             </label>
             <div className="form-actions">
-              <button
+              <Button
                 type="button"
+                variant="secondary"
                 onClick={() => setComposer(null)}
               >
                 Cancel
-              </button>
-              <button
+              </Button>
+              <Button
                 type="submit"
-                className="primary"
-                disabled={saveDraft.isPending}
+                variant="primary"
+                loading={saveDraft.isPending}
+                busyLabel="Saving…"
               >
-                {saveDraft.isPending ? "Saving…" : "Save draft"}
-              </button>
+                Save draft
+              </Button>
             </div>
           </form>
         </Modal>
       )}
 
       {confirmPublish && (
-        <Modal
+        <ConfirmDialog
           title="Confirm announcement publication"
-          close={() => setConfirmPublish(null)}
-        >
-          <div className="form-grid">
-            <ErrorBox error={formError} />
-            <p>
-              Publish <strong>{confirmPublish.title}</strong> to{" "}
-              <strong>
-                {confirmPublish.audienceType === "event"
-                  ? "the whole event"
-                  : confirmPublish.targetDepartments
-                      ?.map((d: any) => d.name)
-                      .join(", ") || "selected departments"}
-              </strong>
-              ?
-            </p>
-            <p className="muted">
-              Publishing locks draft editing and queues in-app notifications for
-              all eligible organizers.
-              {confirmPublish.importance === "Urgent"
-                ? " Because this notice is Urgent, it bypasses optional announcement mute settings."
-                : ""}
-            </p>
-            <div className="form-actions">
-              <button
-                type="button"
-                onClick={() => setConfirmPublish(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={publishMutation.isPending}
-                onClick={() => publishMutation.mutate(confirmPublish)}
-              >
-                {publishMutation.isPending ? "Publishing…" : "Confirm publish"}
-              </button>
-            </div>
-          </div>
-        </Modal>
+          message={
+            <>
+              <p>
+                Publish <strong>{confirmPublish.title}</strong> to{" "}
+                <strong>
+                  {confirmPublish.audienceType === "event"
+                    ? "the whole event"
+                    : confirmPublish.targetDepartments
+                        ?.map((d: any) => d.name)
+                        .join(", ") || "selected departments"}
+                </strong>
+                ?
+              </p>
+              <p className="muted">
+                Publishing locks draft editing and queues in-app notifications for
+                all eligible organizers.
+                {confirmPublish.importance === "Urgent"
+                  ? " Because this notice is Urgent, it bypasses optional announcement mute settings."
+                  : ""}
+              </p>
+            </>
+          }
+          confirmLabel="Confirm publish"
+          busy={publishMutation.isPending}
+          error={formError}
+          onCancel={() => {
+            setConfirmPublish(null);
+            setFormError("");
+          }}
+          onConfirm={() => publishMutation.mutate(confirmPublish)}
+        />
       )}
 
       {confirmArchive && (
-        <Modal
+        <ConfirmDialog
           title="Archive announcement"
-          close={() => setConfirmArchive(null)}
-        >
-          <div className="form-grid">
-            <ErrorBox error={formError} />
-            <p>
+          message={
+            <>
               Archive <strong>{confirmArchive.title}</strong>? Archived
               announcements leave the active feed while preserving audit history.
-            </p>
-            <div className="form-actions">
-              <button
-                type="button"
-                onClick={() => setConfirmArchive(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={archiveMutation.isPending}
-                onClick={() => archiveMutation.mutate(confirmArchive)}
-              >
-                {archiveMutation.isPending ? "Archiving…" : "Confirm archive"}
-              </button>
-            </div>
-          </div>
-        </Modal>
+            </>
+          }
+          confirmLabel="Confirm archive"
+          danger
+          busy={archiveMutation.isPending}
+          error={formError}
+          onCancel={() => {
+            setConfirmArchive(null);
+            setFormError("");
+          }}
+          onConfirm={() => archiveMutation.mutate(confirmArchive)}
+        />
       )}
-    </>
+    </div>
   );
 }

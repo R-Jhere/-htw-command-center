@@ -41,7 +41,18 @@ import {
   progress,
 } from "../../../../packages/shared/domain";
 import { api, apiAll, qc, money, shortDate, today } from "../lib/api";
-import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
+import {
+  Badge,
+  BlockedIndicator,
+  Button,
+  DeadlineBadge,
+  Empty,
+  ErrorBox,
+  Modal,
+  PriorityBadge,
+  Skeleton,
+  Tabs,
+} from "../components/ui";
 import { Stat, PanelTitle } from "./Dashboard";
 import { FormModal, f, display } from "./Records";
 export function EventSettings({
@@ -58,7 +69,7 @@ export function EventSettings({
     queryFn: () => api(`/events/${eventId}/settings`),
   });
   const [edit, setEdit] = useState(false);
-  if (q.isLoading) return <div className="skeleton">Loading settings…</div>;
+  if (q.isLoading) return <Skeleton label="Loading settings…" lines={6} />;
   if (q.error) return <ErrorBox error={q.error} />;
   const e = q.data;
   const fields = [
@@ -173,46 +184,41 @@ export function EventSettings({
     </>
   );
 }
-export function Timeline({ eventId }: { eventId: string }) {
+export function Timeline({
+  eventId,
+  onOpenTask,
+}: {
+  eventId: string;
+  onOpenTask?: (taskId: string) => void;
+}) {
   const q = useQuery({
     queryKey: ["event", eventId, "timeline"],
     queryFn: () => api(`/events/${eventId}/timeline`),
   });
   const [view, setView] = useState("Milestones");
+  const [selectedTask, setSelectedTask] = useState<any>(null);
   if (q.error) return <ErrorBox error={q.error} />;
-  if (q.isLoading) return <div className="skeleton">Loading timeline…</div>;
+  if (q.isLoading) return <Skeleton label="Loading timeline…" lines={6} />;
   const tasks = q.data.items;
-  if (view !== "Milestones")
-    return (
-      <>
-        <div className="tabs">
-          {["Milestones", "Calendar", "Gantt"].map((v) => (
-            <button
-              key={v}
-              className={v === view ? "selected" : ""}
-              onClick={() => setView(v)}
-            >
-              {v}
-            </button>
-          ))}
-        </div>
-        <PlanningSchedule tasks={tasks} view={view} />
-      </>
-    );
   return (
-    <>
-      <div className="tabs">
-        {["Milestones", "Calendar", "Gantt"].map((v) => (
-          <button
-            key={v}
-            className={v === view ? "selected" : ""}
-            onClick={() => setView(v)}
-          >
-            {v}
-          </button>
-        ))}
-      </div>
-      {view === "Milestones" ? (
+    <div className="phase-entrance">
+      <Tabs
+        ariaLabel="Timeline view"
+        inset={false}
+        tabs={["Milestones", "Calendar", "Gantt"].map((v) => ({
+          key: v,
+          label: v,
+        }))}
+        active={view}
+        onChange={setView}
+      />
+      {view !== "Milestones" ? (
+        <PlanningSchedule
+          tasks={tasks}
+          view={view}
+          onOpenTask={onOpenTask}
+        />
+      ) : (
         <div className="timeline">
           {phases.map((phase, i) => {
             const items = tasks
@@ -229,63 +235,92 @@ export function Timeline({ eventId }: { eventId: string }) {
                     subtitle={`${items.length} tasks · ${progress(items)}% complete`}
                   />
                   {items.map((t: any) => (
-                    <div className="milestone" key={t.id}>
+                    <button
+                      type="button"
+                      className={
+                        "milestone row-clickable " +
+                        (t.isCriticalBlocked
+                          ? "task-row-critical-blocked"
+                          : t.isOverdue
+                            ? "task-row-overdue"
+                            : t.isCritical
+                              ? "task-row-critical"
+                              : "")
+                      }
+                      key={t.id}
+                      onClick={() =>
+                        onOpenTask ? onOpenTask(t.id) : setSelectedTask(t)
+                      }
+                    >
                       <span className="milestone-date">
                         {shortDate(t.deadline)}
                       </span>
                       <div>
                         <strong>{t.title}</strong>
+                        <div className="badge-group" style={{ marginTop: 4 }}>
+                          <PriorityBadge priority={t.priority} />
+                          <DeadlineBadge
+                            classification={t.classification}
+                            dueLabel={t.dueLabel}
+                          />
+                          <BlockedIndicator
+                            isBlocked={t.isBlocked}
+                            isCriticalBlocked={t.isCriticalBlocked}
+                            unresolvedCount={t.unresolvedDependencyCount}
+                            reason={t.blockedReason}
+                          />
+                        </div>
                         <small>
-                          {t.ownerLabel || "Unassigned"} · {t.dateBasis}
+                          {t.assigneeName || t.ownerLabel || "Unassigned"} ·{" "}
+                          {t.dateBasis}
                           {t.offsetDays != null
                             ? " " + t.offsetDays + " days"
                             : ""}
                         </small>
                       </div>
                       <Badge>{t.status}</Badge>
-                    </div>
+                    </button>
                   ))}
-                  {!items.length && <Empty title="No tasks in this phase" />}
+                  {!items.length && (
+                    <Empty
+                      title="No tasks in this phase"
+                      detail="Tasks assigned to this phase will appear in chronological order."
+                    />
+                  )}
                 </div>
               </section>
             );
           })}
         </div>
-      ) : (
-        <div className="calendar-list">
-          {[...tasks]
-            .sort((a: any, b: any) =>
-              (a.deadline || "z").localeCompare(b.deadline || "z"),
-            )
-            .map((t: any) => (
-              <section className="panel calendar-card" key={t.id}>
-                <span className="eyebrow">
-                  {t.deadline
-                    ? new Date(t.deadline).toLocaleDateString("en-IN", {
-                        day: "numeric",
-                        month: "long",
-                        year: "numeric",
-                      })
-                    : "No deadline"}
-                </span>
-                <h3>{t.title}</h3>
-                <p>
-                  {t.phase} · {t.ownerLabel || "Unassigned"}
-                </p>
-                <Badge>{t.status}</Badge>
-              </section>
-            ))}
-        </div>
       )}
-    </>
+      {selectedTask && (
+        <Modal title={selectedTask.title} close={() => setSelectedTask(null)}>
+          <div className="badge-group" style={{ marginBottom: 10 }}>
+            <Badge>{selectedTask.status}</Badge>
+            <PriorityBadge priority={selectedTask.priority} />
+            <DeadlineBadge
+              classification={selectedTask.classification}
+              dueLabel={selectedTask.dueLabel}
+            />
+          </div>
+          <p className="schedule-detail">
+            {shortDate(selectedTask.deadline)} · {selectedTask.phase}
+          </p>
+          <p>{selectedTask.assigneeName || selectedTask.ownerLabel || "Unassigned"}</p>
+          <p>{selectedTask.description || "No additional description."}</p>
+        </Modal>
+      )}
+    </div>
   );
 }
 export function PlanningSchedule({
   tasks,
   view,
+  onOpenTask,
 }: {
   tasks: any[];
   view: string;
+  onOpenTask?: (taskId: string) => void;
 }) {
   const dates = tasks
     .map((t) => t.deadline)
@@ -309,7 +344,7 @@ export function PlanningSchedule({
       {view === "Calendar" ? (
         <section className="panel">
           <div className="panel-title">
-            <button aria-label="Previous month" onClick={() => move(-1)}>
+            <button type="button" aria-label="Previous month" onClick={() => move(-1)}>
               Previous
             </button>
             <h2>
@@ -319,7 +354,7 @@ export function PlanningSchedule({
                 timeZone: "UTC",
               })}
             </h2>
-            <button aria-label="Next month" onClick={() => move(1)}>
+            <button type="button" aria-label="Next month" onClick={() => move(1)}>
               Next
             </button>
           </div>
@@ -346,7 +381,7 @@ export function PlanningSchedule({
                     {tasks
                       .filter((t) => t.deadline === date)
                       .map((t) => (
-                        <button key={t.id} onClick={() => setSelected(t)}>
+                        <button type="button" key={t.id} onClick={() => setSelected(t)}>
                           <small>{t.phase}</small>
                           {t.title}
                         </button>
@@ -393,6 +428,7 @@ export function PlanningSchedule({
                   </strong>
                   <div className="gantt-track">
                     <button
+                      type="button"
                       style={{ marginLeft: left + "%", width: width + "%" }}
                       title={phase + " · " + entries.length + " tasks"}
                       onClick={() => setSelected(entries[0])}
@@ -408,12 +444,33 @@ export function PlanningSchedule({
       )}
       {selected && (
         <Modal title={selected.title} close={() => setSelected(null)}>
-          <Badge>{selected.status}</Badge>
+          <div className="badge-group" style={{ marginBottom: 10 }}>
+            <Badge>{selected.status}</Badge>
+            <PriorityBadge priority={selected.priority} />
+            <DeadlineBadge
+              classification={selected.classification}
+              dueLabel={selected.dueLabel}
+            />
+          </div>
           <p className="schedule-detail">
             {shortDate(selected.deadline)} · {selected.phase}
           </p>
-          <p>{selected.ownerLabel || "Unassigned"}</p>
+          <p>{selected.assigneeName || selected.ownerLabel || "Unassigned"}</p>
           <p>{selected.description || "No additional description."}</p>
+          {onOpenTask && (
+            <div className="detail-actions">
+              <Button
+                variant="primary"
+                onClick={() => {
+                  const id = selected.id;
+                  setSelected(null);
+                  onOpenTask(id);
+                }}
+              >
+                Open in Task Tracker
+              </Button>
+            </div>
+          )}
         </Modal>
       )}
     </>

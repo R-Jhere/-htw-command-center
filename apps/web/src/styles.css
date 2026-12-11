@@ -850,6 +850,17 @@ small {
   font-size: 7px;
   padding: 6px;
 }
+button.department-row {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  box-shadow: none;
+  font-weight: inherit;
+}
 .department-row {
   display: flex;
   align-items: center;
@@ -1406,17 +1417,22 @@ td {
 .row-open:hover {
   background: var(--lime);
 }
+.pager,
 .table-footer {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 13px 18px;
   font-size: 11px;
 }
+.pager > div,
 .table-footer > div {
   display: flex;
   gap: 8px;
 }
+.pager button,
 .table-footer button {
   font-size: 10px;
   padding: 6px 10px;
@@ -1638,12 +1654,29 @@ td {
   border-radius: 4px;
   box-shadow: 2px 2px 0 var(--ink);
 }
+button.milestone {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  box-shadow: none;
+  font-weight: inherit;
+}
+button.milestone:last-child {
+  border-bottom: 0;
+}
 .milestone {
   display: flex;
   align-items: center;
   gap: 20px;
   padding: 20px;
   border-bottom: 1px solid var(--line);
+}
+.milestone .badge-group {
+  justify-content: flex-start;
 }
 .milestone-date {
   font-weight: 750;
@@ -2199,6 +2232,7 @@ legend {
   .search {
     width: 100%;
   }
+  .pager,
   .table-footer {
     font-size: 10px;
   }
@@ -2255,11 +2289,12 @@ legend {
     gap: 12px;
     padding: 17px;
   }
-  .milestone .badge {
-    margin-left: 75px;
+  .milestone > .badge {
+    margin-left: 0;
   }
   .milestone > div {
     min-width: 120px;
+    text-align: left;
   }
   .milestone small {
     font-size: 10px;
@@ -3666,4 +3701,55 @@ th {
 .confirm-dialog-body p {
   margin: 0 0 16px;
   line-height: 1.55;
+}
+.phase-entrance {
+  animation: phaseSlideUp 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@keyframes phaseSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.quick-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.text-owner-hint {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted-ink);
+  margin-top: 2px;
+}
+.dept-vol-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.dept-vol-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-warm);
+  font-size: 12px;
+}
+.row-clickable {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+.row-clickable:hover {
+  background: var(--surface-warm);
 }

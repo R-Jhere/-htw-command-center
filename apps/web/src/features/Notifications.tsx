@@ -18,6 +18,7 @@ import {
 import { api } from "../lib/api";
 import {
   Badge,
+  Button,
   Empty,
   ErrorBox,
   Pagination,
@@ -467,7 +468,7 @@ export function NotificationsPage({
   const unreadCount = listQuery.data?.unreadCount ?? 0;
 
   return (
-    <div className="notif-center-stack">
+    <div className="notif-center-stack phase-entrance">
       <section className="panel">
         <div className="notif-center-toolbar">
           <Tabs
@@ -480,23 +481,24 @@ export function NotificationsPage({
             ariaLabel="Notification filters"
           />
           <div className="detail-actions">
-            <button
-              type="button"
+            <Button
+              variant="secondary"
               onClick={() => setShowPrefs((v) => !v)}
               aria-expanded={showPrefs}
             >
               <SlidersHorizontal size={16} aria-hidden="true" />
               {showPrefs ? "Hide preferences" : "Preferences"}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={unreadCount === 0 || markAllRead.isPending}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={unreadCount === 0}
+              loading={markAllRead.isPending}
+              busyLabel="Marking…"
               onClick={() => markAllRead.mutate()}
             >
               <CheckCheck size={16} aria-hidden="true" />
               Mark all read ({unreadCount})
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -541,7 +543,7 @@ export function NotificationsPage({
                       <div className="notif-card-top">
                         <div className="notif-card-badges">
                           <strong>{item.title}</strong>
-                          {isUnread && <Badge>Pending</Badge>}
+                          {isUnread && <Badge>Unread</Badge>}
                           {importance && <Badge>{importance}</Badge>}
                           {!item.entityAccessible && (
                             <span className="badge neutral">Restricted</span>

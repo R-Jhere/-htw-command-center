@@ -25,10 +25,12 @@ import { api, money, shortDate, today } from "../lib/api";
 import {
   Badge,
   BlockedIndicator,
+  Button,
   DeadlineBadge,
   Empty,
   ErrorBox,
   PriorityBadge,
+  Skeleton,
 } from "../components/ui";
 import {
   BudgetAllocationChart,
@@ -43,18 +45,20 @@ export function Dashboard({
   go,
   actionOnly,
   user,
+  onOpenTask,
 }: {
   eventId: string;
   go: (v: string) => void;
   actionOnly: boolean;
   user: any;
+  onOpenTask?: (taskId: string) => void;
 }) {
   const q = useQuery({
     queryKey: ["event", eventId, "dashboard"],
     queryFn: () => api(`/events/${eventId}/dashboard`),
   });
   if (q.isLoading)
-    return <div className="skeleton">Loading your workspace…</div>;
+    return <Skeleton label="Loading your workspace…" lines={6} />;
   if (q.error) return <ErrorBox error={q.error} />;
   const d = q.data,
     event = d.event,
@@ -79,7 +83,27 @@ export function Dashboard({
   );
   if (actionOnly)
     return (
-      <>
+      <div className="phase-entrance">
+        <div className="quick-actions-row" style={{ marginBottom: 16 }}>
+          {d.myTaskSummary && (
+            <Button size="sm" variant="secondary" onClick={() => go("my-tasks")}>
+              Open My Tasks
+            </Button>
+          )}
+          {d.tasks && (
+            <Button size="sm" variant="secondary" onClick={() => go("tasks")}>
+              Open Task Tracker
+            </Button>
+          )}
+          {d.approvals && (
+            <Button size="sm" variant="secondary" onClick={() => go("approvals")}>
+              Review Approvals ({pending.length})
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" onClick={() => go("announcements")}>
+            Announcements
+          </Button>
+        </div>
         {d.myTaskSummary && (
           <>
             <div className="section-label">
@@ -144,27 +168,48 @@ export function Dashboard({
             subtitle="Critical, overdue, due-soon, and blocked tasks inside your scope."
             tasks={importantTasks.slice(0, 6)}
             go={go}
+            onOpenTask={onOpenTask}
           />
           <section className="panel">
-            <PanelTitle title="Blockers & dependencies" />
+            <PanelTitle
+              title="Blockers & dependencies"
+              subtitle="Blocked tasks stay open until prerequisites finish."
+              action={d.tasks ? "Task Tracker" : undefined}
+              onClick={d.tasks ? () => go("tasks") : undefined}
+            />
             {tasks
               .filter((t: any) => t.isBlocked)
               .slice(0, 6)
               .map((t: any) => (
                 <button
+                  type="button"
                   className="list-row"
                   key={t.id}
-                  onClick={() => go("tasks")}
+                  onClick={() => (onOpenTask ? onOpenTask(t.id) : go("tasks"))}
                 >
                   <span>
                     <strong>{t.title}</strong>{" "}
-                    <PriorityBadge priority={t.priority} />
+                    <span className="badge-group" style={{ marginTop: 4 }}>
+                      <PriorityBadge priority={t.priority} />
+                      <DeadlineBadge
+                        classification={t.classification}
+                        dueLabel={t.dueLabel}
+                      />
+                    </span>
                   </span>
-                  <span>{t.blockedReason || t.blocker || "Blocked"}</span>
+                  <span>
+                    {t.blockedReason || t.blocker || "Blocked"}
+                    {t.assigneeName || t.ownerLabel
+                      ? ` · ${t.assigneeName || t.ownerLabel}`
+                      : ""}
+                  </span>
                 </button>
               ))}
             {!tasks.some((t: any) => t.isBlocked) && (
-              <Empty title="No blockers recorded" />
+              <Empty
+                title="No blockers recorded"
+                detail="All visible tasks currently have clear prerequisites."
+              />
             )}
           </section>
         </div>
@@ -192,10 +237,10 @@ export function Dashboard({
             )}
           </div>
         )}
-      </>
+      </div>
     );
   return (
-    <>
+    <div className="phase-entrance">
       <section className="hero-banner">
         <div>
           <span className="tag">THE ROAD TO SEASON 02</span>
@@ -298,6 +343,7 @@ export function Dashboard({
               5,
             )}
             go={go}
+            onOpenTask={onOpenTask}
           />
           {d.departments && (
             <section className="panel">
@@ -321,7 +367,12 @@ export function Dashboard({
               </div>
               <div className="department-list">
                 {departments.slice(0, 5).map((dep: any, i: number) => (
-                  <div className="department-row" key={dep.id}>
+                  <button
+                    type="button"
+                    className="department-row row-clickable"
+                    key={dep.id}
+                    onClick={() => go("departments")}
+                  >
                     <span className={"dept-icon color-" + i}>
                       {dep.name.slice(0, 2).toUpperCase()}
                     </span>
@@ -346,7 +397,7 @@ export function Dashboard({
                         }}
                       />
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             </section>
@@ -673,7 +724,7 @@ export function Dashboard({
         </section>
       )}
       {d.taskWorkload && <TaskWorkloadAnalytics workload={d.taskWorkload} />}
-    </>
+    </div>
   );
 }
 export function Stat({
@@ -693,13 +744,14 @@ export function Stat({
 }) {
   return (
     <button
+      type="button"
       className={"stat-card " + color}
       onClick={onClick}
       disabled={!onClick}
     >
       <div>
         <span>{title}</span>
-        <Icon size={20} />
+        <Icon size={20} aria-hidden={true} />
       </div>
       <strong>{value}</strong>
       <p>{detail}</p>
@@ -724,7 +776,7 @@ export function PanelTitle({
         {subtitle && <p>{subtitle}</p>}
       </div>
       {action && (
-        <button className="text-button" onClick={onClick}>
+        <button type="button" className="text-button" onClick={onClick}>
           {action}
           <ChevronRight size={15} />
         </button>
@@ -737,11 +789,13 @@ export function TaskPanel({
   subtitle = "Small steps toward a big event.",
   tasks,
   go,
+  onOpenTask,
 }: {
   title?: string;
   subtitle?: string;
   tasks: any[];
   go: (s: string) => void;
+  onOpenTask?: (taskId: string) => void;
 }) {
   return (
     <section className="panel">
@@ -755,6 +809,7 @@ export function TaskPanel({
         <div className="agenda">
           {tasks.map((t) => (
             <button
+              type="button"
               className={
                 "agenda-row " +
                 (t.isCriticalBlocked
@@ -765,7 +820,7 @@ export function TaskPanel({
                       ? "task-row-critical"
                       : "")
               }
-              onClick={() => go("tasks")}
+              onClick={() => (onOpenTask ? onOpenTask(t.id) : go("tasks"))}
               key={t.id}
             >
               <span

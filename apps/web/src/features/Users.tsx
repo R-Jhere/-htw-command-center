@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, Plus, ShieldCheck, X } from "lucide-react";
+import { KeyRound, Plus, Search, ShieldCheck, X } from "lucide-react";
 import {
   roles,
   permissionModules,
@@ -10,7 +10,16 @@ import {
   type Permission,
 } from "../../../../packages/shared/domain";
 import { api, apiAll, qc } from "../lib/api";
-import { Badge, ConfirmDialog, Empty, ErrorBox, Modal } from "../components/ui";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Empty,
+  ErrorBox,
+  Modal,
+  Skeleton,
+  Tabs,
+} from "../components/ui";
 import { PanelTitle } from "./Dashboard";
 import { ProfileAvatar } from "./Profile";
 export { Profile } from "./Profile";
@@ -592,6 +601,7 @@ export function UserManagement({
     "All" | "Pending" | "Accepted" | "Expired" | "Revoked"
   >("All");
   const [actionError, setActionError] = useState("");
+  const [memberQuery, setMemberQuery] = useState("");
   const [revokingId, setRevokingId] = useState("");
   const [revokeTarget, setRevokeTarget] = useState<any>(null);
   const [revokeError, setRevokeError] = useState("");
@@ -621,61 +631,107 @@ export function UserManagement({
         Invitation links expire after 48 hours and work once. Official institutional
         emails verify mailbox ownership upon activation.
       </div>
-      <div className="tabs">
-        <button
-          className={tab === "members" ? "selected" : ""}
-          onClick={() => setTab("members")}
-        >
-          Members ({membersQuery.data?.items?.length ?? 0})
-        </button>
-        <button
-          className={tab === "roles" ? "selected" : ""}
-          onClick={() => setTab("roles")}
-        >
-          Custom Roles ({customRoles.length})
-        </button>
-        <button
-          className={tab === "invitations" ? "selected" : ""}
-          onClick={() => setTab("invitations")}
-        >
-          Invitations ({invitationsQuery.data?.items?.length ?? 0})
-        </button>
-      </div>
+      <Tabs
+        ariaLabel="User management sections"
+        inset={false}
+        tabs={[
+          {
+            key: "members",
+            label: "Members",
+            count: membersQuery.data?.items?.length ?? 0,
+          },
+          {
+            key: "roles",
+            label: "Custom Roles",
+            count: customRoles.length,
+          },
+          {
+            key: "invitations",
+            label: "Invitations",
+            count: invitationsQuery.data?.items?.length ?? 0,
+          },
+        ]}
+        active={tab}
+        onChange={(k) => setTab(k as "members" | "roles" | "invitations")}
+      />
 
       <ErrorBox error={actionError} />
 
       {tab === "members" && (
-        <section className="panel">
+        <section className="panel phase-entrance">
           <PanelTitle
             title="Event members"
             subtitle="Built-in roles, custom roles, department scopes, and per-user permission overrides."
             action="Invite user"
             onClick={() => setEditing(null)}
           />
+          <div className="table-toolbar" style={{ marginBottom: 14 }}>
+            <div className="search">
+              <Search size={18} />
+              <input
+                aria-label="Search members"
+                placeholder="Search organizer, email, role, or department"
+                value={memberQuery}
+                onChange={(e) => setMemberQuery(e.target.value)}
+              />
+            </div>
+          </div>
           <ErrorBox
             error={
               membersQuery.error || rolesQuery.error || departmentsQuery.error
             }
           />
           {membersQuery.isLoading ? (
-            <div className="skeleton">Loading event members…</div>
+            <Skeleton label="Loading event members…" lines={4} />
           ) : !membersQuery.data?.items?.length ? (
             <Empty title="No members yet" />
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Organizer</th>
-                    <th>Email & campus ID</th>
-                    <th>Roles & overrides</th>
-                    <th>Departments</th>
-                    <th>Status</th>
-                    <th>Access</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {membersQuery.data.items.map((m: any) => {
+          ) : (() => {
+            const needle = memberQuery.trim().toLowerCase();
+            const visibleMembers = needle
+              ? membersQuery.data.items.filter((m: any) => {
+                  const deptNames = (m.departmentIds || []).map(
+                    (id: string) => departmentMap.get(id) || id,
+                  );
+                  const roleList = formatRoleLabels(m);
+                  return [
+                    m.user?.name,
+                    m.user?.email,
+                    m.user?.institutionalEmail,
+                    ...roleList,
+                    ...deptNames,
+                  ]
+                    .filter(Boolean)
+                    .some((v) => String(v).toLowerCase().includes(needle));
+                })
+              : membersQuery.data.items;
+            if (!visibleMembers.length) {
+              return (
+                <Empty
+                  title="No matching organizers"
+                  detail={`No event members matched "${memberQuery.trim()}".`}
+                  action={
+                    <Button variant="secondary" onClick={() => setMemberQuery("")}>
+                      Clear search
+                    </Button>
+                  }
+                />
+              );
+            }
+            return (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Organizer</th>
+                      <th>Email & campus ID</th>
+                      <th>Roles & overrides</th>
+                      <th>Departments</th>
+                      <th>Status</th>
+                      <th>Access</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleMembers.map((m: any) => {
                     const roleList = formatRoleLabels(m);
                     const overrideCount = Array.isArray(m.overrides)
                       ? m.overrides.length
@@ -752,7 +808,8 @@ export function UserManagement({
                 </tbody>
               </table>
             </div>
-          )}
+            );
+          })()}
         </section>
       )}
 
@@ -766,7 +823,7 @@ export function UserManagement({
           />
           <ErrorBox error={rolesQuery.error} />
           {rolesQuery.isLoading ? (
-            <div className="skeleton">Loading custom roles…</div>
+            <Skeleton label="Loading custom roles…" lines={4} />
           ) : !customRoles.length ? (
             <Empty
               title="No custom roles yet"
@@ -855,7 +912,7 @@ export function UserManagement({
           </div>
           <ErrorBox error={invitationsQuery.error} />
           {invitationsQuery.isLoading ? (
-            <div className="skeleton">Loading invitations…</div>
+            <Skeleton label="Loading invitations…" lines={4} />
           ) : !filteredInvitations.length ? (
             <Empty
               title={

@@ -9,47 +9,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, qc } from "../lib/api";
-import { Badge, ErrorBox } from "../components/ui";
+import { Badge, ErrorBox, ProfileAvatar } from "../components/ui";
 import { PanelTitle } from "./Dashboard";
 import { NotificationPreferencesSection } from "./Notifications";
 
-export function ProfileAvatar({
-  name,
-  avatarUrl,
-  hasAvatar,
-  size = "md",
-}: {
-  name: string;
-  avatarUrl?: string | null;
-  hasAvatar?: boolean;
-  size?: "sm" | "md" | "lg";
-}) {
-  const [imgFailed, setImgFailed] = useState(false);
-  useEffect(() => {
-    setImgFailed(false);
-  }, [avatarUrl]);
-  const initials =
-    name
-      .trim()
-      .split(/\s+/)
-      .slice(0, 2)
-      .map((part) => part[0] || "")
-      .join("")
-      .toUpperCase() || "?";
-
-  if (hasAvatar && avatarUrl && !imgFailed) {
-    return (
-      <span className={`avatar avatar-${size} has-image`}>
-        <img
-          src={avatarUrl}
-          alt={`${name} avatar`}
-          onError={() => setImgFailed(true)}
-        />
-      </span>
-    );
-  }
-  return <span className={`avatar avatar-${size}`}>{initials}</span>;
-}
+export { ProfileAvatar };
 
 export function Profile({
   user,

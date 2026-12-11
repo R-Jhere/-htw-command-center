@@ -10,10 +10,12 @@ import { api, apiAll, shortDate } from "../lib/api";
 import {
   Badge,
   BlockedIndicator,
+  Button,
   DeadlineBadge,
   Empty,
   ErrorBox,
   Modal,
+  Pagination,
   PriorityBadge,
   Skeleton,
   Tabs,
@@ -45,12 +47,14 @@ export function MyTasks({
   notify,
   focusedTaskId,
   onClearFocus,
+  onOpenTaskTracker,
 }: {
   eventId: string;
   access: any;
   notify: (s: string) => void;
   focusedTaskId?: string | null;
   onClearFocus?: () => void;
+  onOpenTaskTracker?: () => void;
 }) {
   const [preset, setPreset] = useState<PresetKey>("all");
   const [query, setQuery] = useState("");
@@ -246,6 +250,18 @@ export function MyTasks({
                 ? "No tasks are currently assigned to your account. Ask your department lead or admin to assign tasks."
                 : "No tasks match the selected preset and filters."
             }
+            action={
+              preset === "all" &&
+              !query &&
+              !priority &&
+              !departmentId &&
+              onOpenTaskTracker &&
+              scope(access, "tasks", "view") ? (
+                <Button variant="secondary" onClick={onOpenTaskTracker}>
+                  Open Task Tracker
+                </Button>
+              ) : undefined
+            }
           />
         ) : (
           <div className="table-wrap">
@@ -320,6 +336,7 @@ export function MyTasks({
                       </td>
                       <td>
                         <button
+                          type="button"
                           className="row-open"
                           aria-label={`Open ${t.title}`}
                           onClick={() => setDetail(t)}
@@ -335,23 +352,13 @@ export function MyTasks({
           </div>
         )}
 
-        <div className="table-footer">
-          <span>
-            {total} {total === 1 ? "task" : "tasks"}{" "}
-            <span className="muted">· Page {page}</span>
-          </span>
-          <div>
-            <button disabled={page === 1} onClick={() => setPage((p) => p - 1)}>
-              Previous
-            </button>
-            <button
-              disabled={page * 25 >= total}
-              onClick={() => setPage((p) => p + 1)}
-            >
-              Next
-            </button>
-          </div>
-        </div>
+        <Pagination
+          page={page}
+          limit={25}
+          total={total}
+          itemLabel={total === 1 ? "task" : "tasks"}
+          onPageChange={setPage}
+        />
       </section>
 
       {detail && (

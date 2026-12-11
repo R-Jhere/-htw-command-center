@@ -1,18 +1,52 @@
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { api, qc } from "./lib/api";
-import { Badge, Empty, ErrorBox, ErrorBoundary, Toast } from "./components/ui";
-import { Dashboard } from "./features/Dashboard";
-import { Records } from "./features/Records";
-import { EventSettings, Timeline } from "./features/Settings";
-import { Reports } from "./features/Reports";
-import { MyTasks } from "./features/MyTasks";
-import { Profile, ProfileAvatar } from "./features/Profile";
-import { UserManagement } from "./features/Users";
-import { Imports } from "./features/Imports";
-import { ActivityLog } from "./features/ActivityLog";
+import {
+  Badge,
+  Empty,
+  ErrorBox,
+  ErrorBoundary,
+  ProfileAvatar,
+  Skeleton,
+  Toast,
+} from "./components/ui";
 import { Login } from "./features/Login";
 import { NotificationBell, NotificationsPage } from "./features/Notifications";
-import { AnnouncementsPage } from "./features/Announcements";
-import React, { useState, useEffect, useRef } from "react";
+
+const Dashboard = lazy(() =>
+  import("./features/Dashboard").then((m) => ({ default: m.Dashboard })),
+);
+const Records = lazy(() =>
+  import("./features/Records").then((m) => ({ default: m.Records })),
+);
+const EventSettings = lazy(() =>
+  import("./features/Settings").then((m) => ({ default: m.EventSettings })),
+);
+const Timeline = lazy(() =>
+  import("./features/Settings").then((m) => ({ default: m.Timeline })),
+);
+const Reports = lazy(() =>
+  import("./features/Reports").then((m) => ({ default: m.Reports })),
+);
+const MyTasks = lazy(() =>
+  import("./features/MyTasks").then((m) => ({ default: m.MyTasks })),
+);
+const Profile = lazy(() =>
+  import("./features/Profile").then((m) => ({ default: m.Profile })),
+);
+const UserManagement = lazy(() =>
+  import("./features/Users").then((m) => ({ default: m.UserManagement })),
+);
+const Imports = lazy(() =>
+  import("./features/Imports").then((m) => ({ default: m.Imports })),
+);
+const ActivityLog = lazy(() =>
+  import("./features/ActivityLog").then((m) => ({ default: m.ActivityLog })),
+);
+const AnnouncementsPage = lazy(() =>
+  import("./features/Announcements").then((m) => ({
+    default: m.AnnouncementsPage,
+  })),
+);
 import { createRoot } from "react-dom/client";
 import {
   QueryClient,
@@ -469,67 +503,78 @@ function App() {
               title="Access restricted"
               detail="Your role does not grant access to this section."
             />
-          ) : page === "dashboard" || page === "actions" ? (
-            <Dashboard
-              eventId={eventId}
-              go={go}
-              actionOnly={page === "actions"}
-              user={me.data.user}
-            />
-          ) : page === "my-tasks" ? (
-            <MyTasks
-              eventId={eventId}
-              access={access}
-              notify={notify}
-              focusedTaskId={focusedTaskId}
-              onClearFocus={() => setFocusedTaskId(null)}
-            />
-          ) : page === "notifications" ? (
-            <NotificationsPage
-              eventId={eventId}
-              onOpenEntity={openEntity}
-              notify={notify}
-            />
-          ) : page === "announcements" ? (
-            <AnnouncementsPage
-              eventId={eventId}
-              access={access}
-              notify={notify}
-              focusedAnnouncementId={focusedAnnouncementId}
-              onClearFocus={() => setFocusedAnnouncementId(null)}
-            />
-          ) : page === "settings" ? (
-            <EventSettings
-              eventId={eventId}
-              canEdit={!!scope(access, "settings", "edit")}
-              notify={notify}
-            />
-          ) : page === "timeline" ? (
-            <Timeline eventId={eventId} />
-          ) : page === "reports" ? (
-            <Reports access={access} eventId={eventId} />
-          ) : page === "profile" ? (
-            <Profile
-              user={me.data.user}
-              membership={membership}
-              notify={notify}
-            />
-          ) : page === "users" ? (
-            <UserManagement eventId={eventId} notify={notify} />
-          ) : page === "imports" ? (
-            <Imports eventId={eventId} notify={notify} />
-          ) : page === "activity" ? (
-            <ActivityLog eventId={eventId} />
           ) : (
-            <Records
-              key={eventId+page}
-              module={page}
-              eventId={eventId}
-              access={access}
-              notify={notify}
-              focusedRecordId={page === "tasks" ? focusedTaskId : null}
-              onClearFocus={() => setFocusedTaskId(null)}
-            />
+            <Suspense
+              fallback={<Skeleton label="Loading workspace section…" lines={6} />}
+            >
+              {page === "dashboard" || page === "actions" ? (
+                <Dashboard
+                  eventId={eventId}
+                  go={go}
+                  actionOnly={page === "actions"}
+                  user={me.data.user}
+                  onOpenTask={(id) => openEntity("task", id)}
+                />
+              ) : page === "my-tasks" ? (
+                <MyTasks
+                  eventId={eventId}
+                  access={access}
+                  notify={notify}
+                  focusedTaskId={focusedTaskId}
+                  onClearFocus={() => setFocusedTaskId(null)}
+                  onOpenTaskTracker={() => go("tasks")}
+                />
+              ) : page === "notifications" ? (
+                <NotificationsPage
+                  eventId={eventId}
+                  onOpenEntity={openEntity}
+                  notify={notify}
+                />
+              ) : page === "announcements" ? (
+                <AnnouncementsPage
+                  eventId={eventId}
+                  access={access}
+                  notify={notify}
+                  focusedAnnouncementId={focusedAnnouncementId}
+                  onClearFocus={() => setFocusedAnnouncementId(null)}
+                />
+              ) : page === "settings" ? (
+                <EventSettings
+                  eventId={eventId}
+                  canEdit={!!scope(access, "settings", "edit")}
+                  notify={notify}
+                />
+              ) : page === "timeline" ? (
+                <Timeline
+                  eventId={eventId}
+                  onOpenTask={(id) => openEntity("task", id)}
+                />
+              ) : page === "reports" ? (
+                <Reports access={access} eventId={eventId} />
+              ) : page === "profile" ? (
+                <Profile
+                  user={me.data.user}
+                  membership={membership}
+                  notify={notify}
+                />
+              ) : page === "users" ? (
+                <UserManagement eventId={eventId} notify={notify} />
+              ) : page === "imports" ? (
+                <Imports eventId={eventId} notify={notify} />
+              ) : page === "activity" ? (
+                <ActivityLog eventId={eventId} />
+              ) : (
+                <Records
+                  key={eventId + page}
+                  module={page}
+                  eventId={eventId}
+                  access={access}
+                  notify={notify}
+                  focusedRecordId={page === "tasks" ? focusedTaskId : null}
+                  onClearFocus={() => setFocusedTaskId(null)}
+                />
+              )}
+            </Suspense>
           )}
           <footer>
             <span>

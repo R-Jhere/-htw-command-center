@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -30,7 +30,7 @@ export function Badge({ children }: { children: React.ReactNode }) {
                   value,
                 )
               ? "pink"
-              : /Due Soon/.test(value)
+              : /Unread|Due Soon/.test(value)
                 ? "blue"
                 : "neutral")
       }
@@ -592,6 +592,44 @@ export function ConfirmDialog({
       </div>
     </Modal>
   );
+}
+
+export function ProfileAvatar({
+  name,
+  avatarUrl,
+  hasAvatar,
+  size = "md",
+}: {
+  name: string;
+  avatarUrl?: string | null;
+  hasAvatar?: boolean;
+  size?: "sm" | "md" | "lg";
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+  const initials =
+    name
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0] || "")
+      .join("")
+      .toUpperCase() || "?";
+
+  if (hasAvatar && avatarUrl && !imgFailed) {
+    return (
+      <span className={`avatar avatar-${size} has-image`}>
+        <img
+          src={avatarUrl}
+          alt={`${name} avatar`}
+          onError={() => setImgFailed(true)}
+        />
+      </span>
+    );
+  }
+  return <span className={`avatar avatar-${size}`}>{initials}</span>;
 }
 
 export class ErrorBoundary extends React.Component<
