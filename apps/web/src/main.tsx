@@ -4,7 +4,8 @@ import { Dashboard } from "./features/Dashboard";
 import { Records } from "./features/Records";
 import { EventSettings, Timeline } from "./features/Settings";
 import { Reports } from "./features/Reports";
-import { Profile, UserManagement } from "./features/Users";
+import { Profile, ProfileAvatar } from "./features/Profile";
+import { UserManagement } from "./features/Users";
 import { Imports } from "./features/Imports";
 import { ActivityLog } from "./features/ActivityLog";
 import { Login } from "./features/Login";
@@ -238,9 +239,12 @@ function App() {
             <ShieldCheck size={16} /> Private organizer workspace
           </div>
           <button className="profile" onClick={() => go("profile")}>
-            <span className="avatar">
-              {me.data.user.name.slice(0, 2).toUpperCase()}
-            </span>
+            <ProfileAvatar
+              name={me.data.user.name}
+              avatarUrl={me.data.user.avatarUrl}
+              hasAvatar={me.data.user.hasAvatar}
+              size="sm"
+            />
             <span>
               {me.data.user.name}
               <small>{membership.roles.join(", ")}</small>
@@ -286,7 +290,14 @@ function App() {
               aria-label="Profile"
               onClick={() => go("profile")}
             >
-              {me.data.user.name.slice(0, 1)}
+              {me.data.user.hasAvatar && me.data.user.avatarUrl ? (
+                <img
+                  src={me.data.user.avatarUrl}
+                  alt={me.data.user.name}
+                />
+              ) : (
+                me.data.user.name.slice(0, 1).toUpperCase()
+              )}
             </button>
           </div>
         </header>
@@ -338,7 +349,11 @@ function App() {
           ) : page === "reports" ? (
             <Reports access={access} eventId={eventId} />
           ) : page === "profile" ? (
-            <Profile user={me.data.user} />
+            <Profile
+              user={me.data.user}
+              membership={membership}
+              notify={notify}
+            />
           ) : page === "users" ? (
             <UserManagement eventId={eventId} notify={notify} />
           ) : page === "imports" ? (

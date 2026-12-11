@@ -13,9 +13,21 @@ import {
   schemas,
   csv,
   date,
+  normalizeEmail,
+  validateInstitutionalEmail,
+  profileUpdateSchema,
+  computeProfileCompletion,
 } from "../packages/shared/domain";
 import { parseWorkbook } from "../scripts/import/parse";
-import { validateRuntimeConfig, parseSessionHours } from "../apps/api/src/config";
+import {
+  validateRuntimeConfig,
+  parseSessionHours,
+  parseInstitutionalDomains,
+} from "../apps/api/src/config";
+import {
+  AVATAR_MAX_BYTES,
+  inspectAvatarBuffer,
+} from "../apps/api/src/avatar";
 import { existsSync, readFileSync } from "node:fs";
 describe("Planning calculations", () => {
   it("reconciles the documented budget and contingency in minor units", () => {
@@ -503,5 +515,143 @@ describe("Runtime security configuration validation", () => {
         SESSION_HOURS: "12",
       }),
     ).not.toThrow();
+    expect(() =>
+      validateRuntimeConfig({
+        DATABASE_URL: "postgresql://htw:pw@127.0.0.1:5432/htw",
+        INSTITUTIONAL_EMAIL_DOMAINS: "invalid domain",
+      }),
+    ).toThrow(/INSTITUTIONAL_EMAIL_DOMAINS/);
+    expect(parseInstitutionalDomains("  @GEHU.AC.IN , bhimtal.gehu.ac.in ")).toEqual([
+      "gehu.ac.in",
+      "bhimtal.gehu.ac.in",
+    ]);
+  });
+});
+
+function makePngHeader(width: number, height: number) {
+  const buf = Buffer.alloc(32);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write("IHDR", 12, "ascii");
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  buf[24] = 8;
+  buf[25] = 2;
+  return buf;
+}
+
+function makeJpegHeader(width: number, height: number) {
+  return Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x0b, 0x08, (height >> 8) & 0xff, height & 0xff, (width >> 8) & 0xff, width & 0xff, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+}
+
+function makeWebpHeader(width: number, height: number) {
+  const buf = Buffer.alloc(32);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(24, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8L", 12, "ascii");
+  buf.writeUInt32LE(12, 16);
+  buf[20] = 0x2f;
+  const packed = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
+  buf.writeUInt32LE(packed >>> 0, 21);
+  return buf;
+}
+
+describe("Organizer profile & institutional email validation", () => {
+  it("normalizes and validates permitted institutional domains", () => {
+    expect(normalizeEmail(" Student.240111260@GEHU.AC.IN ")).toBe(
+      "student.240111260@gehu.ac.in",
+    );
+    expect(
+      validateInstitutionalEmail(" Student.240111260@GEHU.AC.IN "),
+    ).toEqual({ ok: true, value: "student.240111260@gehu.ac.in" });
+    expect(validateInstitutionalEmail("")).toEqual({ ok: true, value: null });
+
+    const wrongDomain = validateInstitutionalEmail("organizer@gmail.com");
+    expect(wrongDomain.ok).toBe(false);
+    const lookalikeDomain = validateInstitutionalEmail(
+      "organizer@evil-gehu.ac.in",
+    );
+    expect(lookalikeDomain.ok).toBe(false);
+    const customAllowed = validateInstitutionalEmail(
+      "organizer@bhimtal.gehu.ac.in",
+      ["gehu.ac.in", "bhimtal.gehu.ac.in"],
+    );
+    expect(customAllowed).toEqual({
+      ok: true,
+      value: "organizer@bhimtal.gehu.ac.in",
+    });
+  });
+
+  it("validates organizer profile inputs and computes completion", () => {
+    const parsed = profileUpdateSchema.parse({
+      name: "  Aarav Joshi ",
+      phone: " +91 98765-43210 ",
+      institutionalEmail: "aarav@gehu.ac.in",
+    });
+    expect(parsed.name).toBe("Aarav Joshi");
+    expect(parsed.phone).toBe("+91 98765-43210");
+    expect(() =>
+      profileUpdateSchema.parse({ name: "A", phone: "not-a-phone" }),
+    ).toThrow();
+
+    expect(
+      computeProfileCompletion({
+        name: "Aarav",
+        hasAvatar: true,
+        institutionalEmail: "aarav@gehu.ac.in",
+        institutionalEmailVerifiedAt: null,
+      }).percent,
+    ).toBe(75);
+    expect(
+      computeProfileCompletion({
+        name: "Aarav",
+        hasAvatar: true,
+        institutionalEmail: "aarav@gehu.ac.in",
+        institutionalEmailVerifiedAt: new Date(),
+      }).percent,
+    ).toBe(100);
+  });
+
+  it("verifies binary PNG, JPEG, and WebP headers and rejects forged or oversized images", () => {
+    expect(inspectAvatarBuffer(makePngHeader(128, 128), "image/png")).toEqual({
+      mimeType: "image/png",
+      width: 128,
+      height: 128,
+      size: 32,
+    });
+    expect(inspectAvatarBuffer(makeJpegHeader(256, 256), "image/jpeg")).toEqual({
+      mimeType: "image/jpeg",
+      width: 256,
+      height: 256,
+      size: 35,
+    });
+    expect(inspectAvatarBuffer(makeWebpHeader(96, 96), "image/webp")).toEqual({
+      mimeType: "image/webp",
+      width: 96,
+      height: 96,
+      size: 32,
+    });
+
+    expect(() =>
+      inspectAvatarBuffer(Buffer.from("<svg onload=alert(1)></svg>"), "image/svg+xml"),
+    ).toThrow(/JPEG, PNG, and WebP/);
+    expect(() =>
+      inspectAvatarBuffer(Buffer.from("<html><script>alert(1)</script></html>"), "image/png"),
+    ).toThrow(/JPEG, PNG, and WebP/);
+    expect(() => inspectAvatarBuffer(makePngHeader(16, 16), "image/png")).toThrow(
+      /dimensions/,
+    );
+    expect(() =>
+      inspectAvatarBuffer(makePngHeader(5000, 5000), "image/png"),
+    ).toThrow(/dimensions/);
+    expect(() =>
+      inspectAvatarBuffer(Buffer.alloc(AVATAR_MAX_BYTES + 1), "image/png"),
+    ).toThrow(/2 MB/);
   });
 });

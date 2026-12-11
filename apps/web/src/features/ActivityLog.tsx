@@ -6,6 +6,7 @@ import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
 
 const auditModules = [
   "auth",
+  "profile",
   "settings",
   "departments",
   "volunteers",

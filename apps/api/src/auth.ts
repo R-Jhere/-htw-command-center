@@ -7,7 +7,17 @@ export const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 export const token = () => randomBytes(32).toString("hex");
 export type AuthRequest = Request & {
-  user?: { id: string; name: string; email: string };
+  user?: {
+    id: string;
+    name: string;
+    email: string;
+    institutionalEmail: string | null;
+    institutionalEmailVerifiedAt: Date | null;
+    phone: string | null;
+    avatarKey: string | null;
+    avatarMimeType: string | null;
+    status: string;
+  };
   access?: Access;
   eventId?: string;
   requestId?: string;
@@ -63,6 +73,12 @@ export async function authenticate(
       id: session.user.id,
       name: session.user.name,
       email: session.user.email,
+      institutionalEmail: session.user.institutionalEmail,
+      institutionalEmailVerifiedAt: session.user.institutionalEmailVerifiedAt,
+      phone: session.user.phone,
+      avatarKey: session.user.avatarKey,
+      avatarMimeType: session.user.avatarMimeType,
+      status: session.user.status,
     };
     res.locals.csrfToken = session.csrfToken;
     next();

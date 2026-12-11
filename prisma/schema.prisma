@@ -8,14 +8,19 @@ datasource db {
 }
 
 model User {
-  id           String       @id @default(cuid())
-  name         String
-  email        String       @unique
-  passwordHash String
-  status       String       @default("Active")
-  createdAt    DateTime     @default(now())
-  sessions     Session[]
-  memberships  Membership[]
+  id                           String       @id @default(cuid())
+  name                         String
+  email                        String       @unique
+  institutionalEmail           String?      @unique
+  institutionalEmailVerifiedAt DateTime?
+  phone                        String?
+  avatarKey                    String?
+  avatarMimeType               String?
+  passwordHash                 String
+  status                       String       @default("Active")
+  createdAt                    DateTime     @default(now())
+  sessions                     Session[]
+  memberships                  Membership[]
 }
 
 model Session {

@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, LogOut, Plus, ShieldCheck, X } from "lucide-react";
+import { KeyRound, Plus, ShieldCheck, X } from "lucide-react";
 import {
   roles,
   permissionModules,
@@ -12,41 +12,8 @@ import {
 import { api, apiAll, qc } from "../lib/api";
 import { Badge, Empty, ErrorBox, Modal } from "../components/ui";
 import { PanelTitle } from "./Dashboard";
-
-export function Profile({ user }: { user: any }) {
-  const [error, setError] = useState("");
-  const logout = async (all = false) => {
-    try {
-      await api(all ? "/auth/revoke-sessions" : "/auth/logout", "POST");
-      qc.clear();
-      location.href = "/";
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
-  return (
-    <section className="panel profile-panel">
-      <span className="avatar large">
-        {user.name.slice(0, 2).toUpperCase()}
-      </span>
-      <h2>{user.name}</h2>
-      <p>{user.email}</p>
-      <p className="muted">
-        For account recovery or access changes, contact your Super Admin.
-      </p>
-      <ErrorBox error={error} />
-      <div className="detail-actions">
-        <button onClick={() => logout()}>
-          <LogOut size={17} />
-          Sign out
-        </button>
-        <button className="danger" onClick={() => logout(true)}>
-          Revoke all my sessions
-        </button>
-      </div>
-    </section>
-  );
-}
+import { ProfileAvatar } from "./Profile";
+export { Profile } from "./Profile";
 
 function validScopesFor(module: string, action: string, effect: "allow" | "deny") {
   return permissionScopes.filter(
@@ -654,8 +621,8 @@ export function UserManagement({
               <table>
                 <thead>
                   <tr>
-                    <th>Name</th>
-                    <th>Email</th>
+                    <th>Organizer</th>
+                    <th>Email & campus ID</th>
                     <th>Roles & overrides</th>
                     <th>Departments</th>
                     <th>Status</th>
@@ -671,10 +638,43 @@ export function UserManagement({
                     const deptNames = (m.departmentIds || []).map(
                       (id: string) => departmentMap.get(id) || id,
                     );
+                    const verifiedInst = Boolean(
+                      m.user.institutionalEmail &&
+                        m.user.institutionalEmailVerifiedAt,
+                    );
                     return (
                       <tr key={m.id}>
-                        <td className="primary-cell">{m.user.name}</td>
-                        <td>{m.user.email}</td>
+                        <td className="primary-cell">
+                          <div className="member-identity">
+                            <ProfileAvatar
+                              name={m.user.name}
+                              avatarUrl={m.user.avatarUrl}
+                              hasAvatar={m.user.hasAvatar}
+                              size="sm"
+                            />
+                            <div>
+                              <div>{m.user.name}</div>
+                              {m.user.phone && (
+                                <small className="muted">{m.user.phone}</small>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <div>{m.user.email}</div>
+                          {m.user.institutionalEmail ? (
+                            <div className="member-inst-row">
+                              <small className="muted">
+                                {m.user.institutionalEmail}
+                              </small>
+                              <Badge>
+                                {verifiedInst ? "Verified" : "Unverified"}
+                              </Badge>
+                            </div>
+                          ) : (
+                            <small className="muted">No institutional email</small>
+                          )}
+                        </td>
                         <td>
                           <div className="badge-group">
                             {roleList.map((r) => (

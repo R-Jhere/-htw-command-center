@@ -1,5 +1,48 @@
 import { test, expect } from "@playwright/test";
 import { existsSync, readFileSync } from "node:fs";
+import { deflateSync } from "node:zlib";
+
+function makeRealPng(width: number, height: number): Buffer {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const chunk = (type: string, data: Buffer) => {
+    const typeBuf = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    let c = 0xffffffff;
+    for (const b of typeBuf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    for (const b of data) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(height * rowSize);
+  for (let y = 0; y < height; y++) {
+    raw[y * rowSize] = 0;
+    for (let x = 0; x < width; x++) {
+      const i = y * rowSize + 1 + x * 3;
+      raw[i] = 199;
+      raw[i + 1] = 243;
+      raw[i + 2] = 107;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 const credentials = () =>
   JSON.parse(readFileSync(".data-test/e2e-auth.json", "utf8"));
 test.beforeEach(async ({ page }) => {
@@ -528,4 +571,77 @@ test("prevents horizontal overflow across all viewports, keeps KPI cards and sid
       expect(metrics.statOverflows).toBe(0);
     }
   }
+});
+
+test("manages organizer profile, institutional email status, and secure avatar upload/replacement/removal", async ({
+  page,
+}) => {
+  const png64 = makeRealPng(64, 64);
+  const png48 = makeRealPng(48, 48);
+
+  await page.getByRole("button", { name: "Profile", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Profile", exact: true })).toBeVisible();
+
+  // Invalid institutional email shows domain validation error.
+  await page.getByLabel("Display name").fill("Super Organizer");
+  await page.getByLabel("Optional phone number").fill("+91 98765 43210");
+  await page.getByLabel("Institutional email").fill("wrong@gmail.com");
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await expect(page.getByRole("alert")).toContainText("@gehu.ac.in");
+
+  // Valid institutional email normalizes and displays Unverified badge cleanly.
+  const instLower = `student.${Date.now()}@gehu.ac.in`;
+  await page.getByLabel("Institutional email").fill(instLower.toUpperCase());
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await expect(page.getByText(instLower)).toBeVisible();
+  await expect(
+    page.locator(".institutional-status-head").getByText("Unverified", { exact: true }),
+  ).toBeVisible();
+
+  // Reject invalid image content disguised with .png extension.
+  const fileInput = page.getByLabel("Choose profile picture file");
+  await fileInput.setInputFiles({
+    name: "not-an-image.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("<html>not a png</html>"),
+  });
+  await expect(page.getByRole("alert")).toContainText("JPEG, PNG, and WebP");
+
+  // Upload valid PNG avatar and verify rendered image persists across reload.
+  await fileInput.setInputFiles({
+    name: "avatar64.png",
+    mimeType: "image/png",
+    buffer: png64,
+  });
+  await expect(page.getByRole("button", { name: "Replace photo" })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Profile", exact: true }).click();
+  const avatarImg = page.locator(".profile-avatar-block img");
+  await expect(avatarImg).toBeVisible();
+  const loadedWidth1 = await avatarImg.evaluate((el: HTMLImageElement) => el.naturalWidth);
+  expect(loadedWidth1).toBe(64);
+
+  // Replace photo with new dimensions.
+  await page.getByLabel("Choose profile picture file").setInputFiles({
+    name: "avatar48.png",
+    mimeType: "image/png",
+    buffer: png48,
+  });
+  await expect(async () => {
+    const w = await page
+      .locator(".profile-avatar-block img")
+      .evaluate((el: HTMLImageElement) => el.naturalWidth);
+    expect(w).toBe(48);
+  }).toPass();
+
+  // Verify mobile layout on Profile page (360x800).
+  await page.setViewportSize({ width: 360, height: 800 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(1);
+
+  // Remove photo cleanly.
+  await page.getByRole("button", { name: "Remove photo" }).click();
+  await expect(page.getByRole("button", { name: "Upload photo" })).toBeVisible();
 });

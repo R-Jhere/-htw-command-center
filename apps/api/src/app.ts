@@ -10,7 +10,16 @@ import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import multer from "multer";
-import { storeDocument, readDocument, removeOrphanDocument } from "./storage";
+import {
+  storeDocument,
+  readDocument,
+  removeOrphanDocument,
+  storeAvatar,
+  readAvatar,
+  removeAvatar,
+} from "./storage";
+import { parseInstitutionalDomains } from "./config";
+import { AVATAR_MAX_BYTES, inspectAvatarBuffer } from "./avatar";
 import path from "node:path";
 import { db } from "./db";
 import {
@@ -38,6 +47,9 @@ import {
   csv,
   roles,
   date,
+  validateInstitutionalEmail,
+  profileUpdateSchema,
+  computeProfileCompletion,
   type Access,
 } from "../../../packages/shared/domain";
 import { syncPlanningBudget, syncSponsor, allRecords } from "./services";
@@ -64,9 +76,9 @@ const wrap =
   (req, res, next) => {
     Promise.resolve(fn(req, res)).catch(next);
   };
-const fail = (message: string, status = 400) => {
+function fail(message: string, status = 400): never {
   throw Object.assign(new Error(message), { status });
-};
+}
 const audit = async (
   tx: any,
   req: AuthRequest,
@@ -119,7 +131,7 @@ const redactAuditSecrets = (value: unknown): unknown => {
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = /password|hash|token|secret|csrf/i.test(k)
+      out[k] = /password|hash|token|secret|csrf|avatarKey|storageKey/i.test(k)
         ? "[REDACTED]"
         : redactAuditSecrets(v);
     }
@@ -198,6 +210,184 @@ const inviteTotalLimiter = rateLimit({
   legacyHeaders: false,
   message: rateLimitMessage,
 });
+const permittedDomains = () =>
+  parseInstitutionalDomains(process.env.INSTITUTIONAL_EMAIL_DOMAINS);
+
+const avatarCacheTag = (avatarKey?: string | null) =>
+  avatarKey ? hash(avatarKey).slice(0, 12) : null;
+
+const serializeUserProfile = (
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    institutionalEmail?: string | null;
+    institutionalEmailVerifiedAt?: Date | null;
+    phone?: string | null;
+    avatarKey?: string | null;
+    status: string;
+  },
+  domains: string[],
+  customAvatarUrl?: string | null,
+) => {
+  const hasAvatar = Boolean(user.avatarKey);
+  const tag = avatarCacheTag(user.avatarKey);
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    institutionalEmail: user.institutionalEmail ?? null,
+    institutionalEmailVerifiedAt: user.institutionalEmailVerifiedAt ?? null,
+    phone: user.phone ?? null,
+    status: user.status,
+    hasAvatar,
+    avatarUrl: hasAvatar
+      ? customAvatarUrl || `/api/v1/profile/avatar?v=${tag}`
+      : null,
+    permittedInstitutionalDomains: domains,
+    profileCompletion: computeProfileCompletion({
+      name: user.name,
+      hasAvatar,
+      phone: user.phone ?? null,
+      institutionalEmail: user.institutionalEmail ?? null,
+      institutionalEmailVerifiedAt: user.institutionalEmailVerifiedAt ?? null,
+    }),
+  };
+};
+
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: AVATAR_MAX_BYTES, files: 1 },
+});
+
+const handleAvatarUpload = async (
+  req: AuthRequest,
+  res: Response,
+  targetUserId: string,
+  eventScoped: boolean,
+) => {
+  if (!req.file) fail("Choose an image file to upload");
+  const inspected = inspectAvatarBuffer(req.file!.buffer, req.file!.mimetype);
+  const nextKey = randomUUID();
+  await storeAvatar(nextKey, req.file!.buffer, inspected.mimeType);
+  let oldKey: string | null = null;
+  let updated: any;
+  try {
+    updated = await db.$transaction(async (tx) => {
+      const current = await tx.user.findUniqueOrThrow({
+        where: { id: targetUserId },
+        select: { id: true, avatarKey: true, avatarMimeType: true },
+      });
+      oldKey = current.avatarKey;
+      const nextUser = await tx.user.update({
+        where: { id: targetUserId },
+        data: { avatarKey: nextKey, avatarMimeType: inspected.mimeType },
+      });
+      await tx.auditLog.create({
+        data: {
+          eventId: eventScoped ? req.eventId : null,
+          actorId: req.user!.id,
+          action: "avatar updated",
+          module: "profile",
+          recordId: targetUserId,
+          before: {
+            hasAvatar: Boolean(current.avatarKey),
+            mimeType: current.avatarMimeType,
+          },
+          after: {
+            hasAvatar: true,
+            mimeType: inspected.mimeType,
+            width: inspected.width,
+            height: inspected.height,
+            size: inspected.size,
+          },
+          requestId: req.requestId,
+        },
+      });
+      return nextUser;
+    });
+  } catch (err) {
+    await removeAvatar(nextKey).catch(() => {});
+    throw err;
+  }
+  if (oldKey && oldKey !== nextKey) {
+    await removeAvatar(oldKey).catch(() => {});
+  }
+  const domains = permittedDomains();
+  const customUrl = eventScoped
+    ? `/api/v1/events/${req.eventId}/users/${targetUserId}/avatar?v=${avatarCacheTag(updated.avatarKey)}`
+    : undefined;
+  res.json({ user: serializeUserProfile(updated, domains, customUrl) });
+};
+
+const handleAvatarDelete = async (
+  req: AuthRequest,
+  res: Response,
+  targetUserId: string,
+  eventScoped: boolean,
+) => {
+  let oldKey: string | null = null;
+  const updated = await db.$transaction(async (tx) => {
+    const current = await tx.user.findUniqueOrThrow({
+      where: { id: targetUserId },
+      select: { id: true, avatarKey: true, avatarMimeType: true },
+    });
+    oldKey = current.avatarKey;
+    const nextUser = await tx.user.update({
+      where: { id: targetUserId },
+      data: { avatarKey: null, avatarMimeType: null },
+    });
+    if (oldKey) {
+      await tx.auditLog.create({
+        data: {
+          eventId: eventScoped ? req.eventId : null,
+          actorId: req.user!.id,
+          action: "avatar removed",
+          module: "profile",
+          recordId: targetUserId,
+          before: { hasAvatar: true, mimeType: current.avatarMimeType },
+          after: { hasAvatar: false, mimeType: null },
+          requestId: req.requestId,
+        },
+      });
+    }
+    return nextUser;
+  });
+  if (oldKey) {
+    await removeAvatar(oldKey).catch(() => {});
+  }
+  const domains = permittedDomains();
+  res.json({ user: serializeUserProfile(updated, domains) });
+};
+
+const handleAvatarRead = async (res: Response, targetUserId: string) => {
+  const user = await db.user.findUnique({
+    where: { id: targetUserId },
+    select: { avatarKey: true, avatarMimeType: true },
+  });
+  if (!user?.avatarKey || !user.avatarMimeType) {
+    fail("Profile picture not found", 404);
+  }
+  if (
+    !["image/jpeg", "image/png", "image/webp"].includes(user!.avatarMimeType!)
+  ) {
+    fail("Invalid profile picture format", 400);
+  }
+  let contents: Buffer;
+  try {
+    contents = await readAvatar(user!.avatarKey!);
+  } catch (err: any) {
+    if (err?.code === "ENOENT" || err?.name === "NoSuchKey") {
+      fail("Profile picture not found", 404);
+    }
+    throw err;
+  }
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Content-Security-Policy", "default-src 'none'; sandbox");
+  res.set("Content-Disposition", "inline");
+  res.type(user!.avatarMimeType!).send(contents);
+};
+
 app.get(
   "/api/v1/health",
   wrap(async (_req, res) => {
@@ -232,7 +422,7 @@ app.post(
     });
     const csrfToken = await createSession(res, user!.id);
     res.json({
-      user: { id: user!.id, name: user!.name, email: user!.email },
+      user: serializeUserProfile(user!, permittedDomains()),
       csrfToken,
     });
   }),
@@ -313,20 +503,196 @@ app.get(
       include: { event: { select: { id: true, name: true } } },
     });
     const hydrated = await Promise.all(
-      memberships.map(async (m) => ({
-        ...m,
-        permissions: (
-          await db.accessRole.findMany({
-            where: { eventId: m.eventId, id: { in: m.customRoleIds } },
-          })
-        ).flatMap((r) => r.permissions as any[]),
-      })),
+      memberships.map(async (m) => {
+        const [accessRoles, departments] = await Promise.all([
+          m.customRoleIds.length
+            ? db.accessRole.findMany({
+                where: { eventId: m.eventId, id: { in: m.customRoleIds } },
+              })
+            : Promise.resolve([]),
+          m.departmentIds.length
+            ? db.department.findMany({
+                where: {
+                  eventId: m.eventId,
+                  id: { in: m.departmentIds },
+                  archived: false,
+                },
+                select: { id: true, name: true },
+              })
+            : Promise.resolve([]),
+        ]);
+        return {
+          ...m,
+          permissions: accessRoles.flatMap((r) => r.permissions as any[]),
+          customRoleNames: accessRoles.map((r) => r.name),
+          departments,
+        };
+      }),
     );
     res.json({
-      user: req.user,
+      user: serializeUserProfile(req.user!, permittedDomains()),
       csrfToken: res.locals.csrfToken,
       memberships: hydrated,
     });
+  }),
+);
+const forbiddenProfileKeys = new Set([
+  "id",
+  "email",
+  "roles",
+  "customRoleIds",
+  "departmentIds",
+  "overrides",
+  "status",
+  "institutionalEmailVerifiedAt",
+  "avatarKey",
+  "avatarMimeType",
+  "passwordHash",
+  "createdAt",
+]);
+app.get(
+  "/api/v1/profile",
+  wrap(async (req, res) => {
+    res.json({
+      user: serializeUserProfile(req.user!, permittedDomains()),
+    });
+  }),
+);
+app.patch(
+  "/api/v1/profile",
+  wrap(async (req, res) => {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      fail("Invalid profile update payload");
+    }
+    for (const key of Object.keys(req.body)) {
+      if (forbiddenProfileKeys.has(key)) {
+        fail(
+          "Roles, departments, login email, and verification status cannot be changed through profile updates",
+          403,
+        );
+      }
+    }
+    const data = profileUpdateSchema.strict().parse(req.body);
+    const domains = permittedDomains();
+    const instCheck = validateInstitutionalEmail(
+      data.institutionalEmail,
+      domains,
+    );
+    if (!instCheck.ok) fail(instCheck.error, 400);
+    const nextInstEmail = instCheck.value;
+    let updated: any;
+    try {
+      updated = await db.$transaction(async (tx) => {
+        const before = await tx.user.findUniqueOrThrow({
+          where: { id: req.user!.id },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            institutionalEmail: true,
+            institutionalEmailVerifiedAt: true,
+            avatarKey: true,
+            status: true,
+          },
+        });
+        if (nextInstEmail) {
+          const duplicate = await tx.user.findFirst({
+            where: {
+              institutionalEmail: {
+                equals: nextInstEmail,
+                mode: "insensitive",
+              },
+              NOT: { id: req.user!.id },
+            },
+            select: { id: true },
+          });
+          if (duplicate) {
+            fail(
+              "This institutional email is already associated with another organizer account",
+              409,
+            );
+          }
+        }
+        const institutionalChanged =
+          (before.institutionalEmail || null) !== nextInstEmail;
+        const nextVerifiedAt = institutionalChanged
+          ? null
+          : before.institutionalEmailVerifiedAt;
+        const after = await tx.user.update({
+          where: { id: req.user!.id },
+          data: {
+            name: data.name,
+            phone: data.phone ?? null,
+            institutionalEmail: nextInstEmail,
+            institutionalEmailVerifiedAt: nextVerifiedAt,
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            institutionalEmail: true,
+            institutionalEmailVerifiedAt: true,
+            avatarKey: true,
+            status: true,
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            eventId: null,
+            actorId: req.user!.id,
+            action: "profile updated",
+            module: "profile",
+            recordId: req.user!.id,
+            before: {
+              name: before.name,
+              phone: before.phone,
+              institutionalEmail: before.institutionalEmail,
+              institutionalEmailVerifiedAt:
+                before.institutionalEmailVerifiedAt,
+            },
+            after: {
+              name: after.name,
+              phone: after.phone,
+              institutionalEmail: after.institutionalEmail,
+              institutionalEmailVerifiedAt:
+                after.institutionalEmailVerifiedAt,
+            },
+            requestId: req.requestId,
+          },
+        });
+        return after;
+      });
+    } catch (err: any) {
+      if (err?.code === "P2002") {
+        fail(
+          "This institutional email is already associated with another organizer account",
+          409,
+        );
+      }
+      throw err;
+    }
+    res.json({ user: serializeUserProfile(updated, domains) });
+  }),
+);
+app.get(
+  "/api/v1/profile/avatar",
+  wrap(async (req, res) => {
+    await handleAvatarRead(res, req.user!.id);
+  }),
+);
+app.post(
+  "/api/v1/profile/avatar",
+  avatarUpload.single("avatar"),
+  wrap(async (req, res) => {
+    await handleAvatarUpload(req, res, req.user!.id, false);
+  }),
+);
+app.delete(
+  "/api/v1/profile/avatar",
+  wrap(async (req, res) => {
+    await handleAvatarDelete(req, res, req.user!.id, false);
   }),
 );
 app.post(
@@ -625,7 +991,7 @@ router.get(
             { eventId: req.eventId },
             {
               eventId: null,
-              module: "auth",
+              module: { in: ["auth", "profile"] },
               actorId: { in: members.map((m) => m.userId) },
             },
           ],
@@ -708,14 +1074,85 @@ router.get(
   "/users",
   wrap(async (req, res) => {
     requireAccess(req, "users", "view");
-    res.json({
-      items: await db.membership.findMany({
-        where: { eventId: req.eventId },
-        include: {
-          user: { select: { id: true, name: true, email: true, status: true } },
+    const canSeePhone = Boolean(
+      scope(req.access!, "volunteers", "edit") ||
+        scope(req.access!, "users", "manage"),
+    );
+    const items = await db.membership.findMany({
+      where: { eventId: req.eventId },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            institutionalEmail: true,
+            institutionalEmailVerifiedAt: true,
+            phone: true,
+            avatarKey: true,
+            status: true,
+          },
         },
-      }),
+      },
     });
+    res.json({
+      items: items.map((m) => ({
+        ...m,
+        user: {
+          id: m.user.id,
+          name: m.user.name,
+          email: m.user.email,
+          institutionalEmail: m.user.institutionalEmail,
+          institutionalEmailVerifiedAt: m.user.institutionalEmailVerifiedAt,
+          phone: canSeePhone || m.user.id === req.user!.id ? m.user.phone : null,
+          status: m.user.status,
+          hasAvatar: Boolean(m.user.avatarKey),
+          avatarUrl: m.user.avatarKey
+            ? `/api/v1/events/${req.eventId}/users/${m.user.id}/avatar?v=${avatarCacheTag(m.user.avatarKey)}`
+            : null,
+        },
+      })),
+    });
+  }),
+);
+router.get(
+  "/users/:id/avatar",
+  wrap(async (req, res) => {
+    const targetId = String(req.params.id);
+    if (targetId !== req.user!.id) requireAccess(req, "users", "view");
+    const member = await db.membership.findUnique({
+      where: { eventId_userId: { eventId: req.eventId!, userId: targetId } },
+      select: { userId: true },
+    });
+    if (!member) fail("User not found in this event", 404);
+    await handleAvatarRead(res, targetId);
+  }),
+);
+router.post(
+  "/users/:id/avatar",
+  authorize("users", "manage"),
+  avatarUpload.single("avatar"),
+  wrap(async (req, res) => {
+    const targetId = String(req.params.id);
+    const member = await db.membership.findUnique({
+      where: { eventId_userId: { eventId: req.eventId!, userId: targetId } },
+      select: { userId: true },
+    });
+    if (!member) fail("User not found in this event", 404);
+    await handleAvatarUpload(req, res, targetId, true);
+  }),
+);
+router.delete(
+  "/users/:id/avatar",
+  authorize("users", "manage"),
+  wrap(async (req, res) => {
+    const targetId = String(req.params.id);
+    const member = await db.membership.findUnique({
+      where: { eventId_userId: { eventId: req.eventId!, userId: targetId } },
+      select: { userId: true },
+    });
+    if (!member) fail("User not found in this event", 404);
+    await handleAvatarDelete(req, res, targetId, true);
   }),
 );
 router.post(
@@ -1883,9 +2320,11 @@ app.use((err: any, req: AuthRequest, res: Response, _next: NextFunction) => {
               .join("; ")
           : status === 500
             ? "Unexpected server error"
-            : status === 409
+            : status === 409 && err.code === "P2034"
               ? "Conflict: refresh and try again"
-              : err.message,
+              : status === 409 && err.code === "P2002"
+                ? "This value is already associated with another record"
+                : err.message,
       requestId: req.requestId,
     });
 });

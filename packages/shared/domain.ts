@@ -742,3 +742,124 @@ export function parseRupees(value: string) {
   const paise = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
   return moneySchema.parse(paise);
 }
+
+export const defaultInstitutionalEmailDomains = ["gehu.ac.in"] as const;
+
+export function normalizeEmail(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed ? trimmed : null;
+}
+
+export function normalizeOptionalPhone(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+export const profilePhoneSchema = z
+  .union([
+    z.literal(""),
+    z
+      .string()
+      .trim()
+      .min(7, "Phone number is too short")
+      .max(25, "Phone number is too long")
+      .regex(
+        /^[0-9+\-() ]+$/,
+        "Phone number may contain only digits, spaces, +, -, and parentheses",
+      )
+      .refine(
+        (v) => v.replace(/\D/g, "").length >= 7,
+        "Phone number must contain at least 7 digits",
+      ),
+  ])
+  .nullable()
+  .optional()
+  .transform((v) => normalizeOptionalPhone(v));
+
+export function validateInstitutionalEmail(
+  raw: string | null | undefined,
+  permittedDomains: readonly string[] = defaultInstitutionalEmailDomains,
+):
+  | { ok: true; value: string | null }
+  | { ok: false; error: string } {
+  const normalized = normalizeEmail(raw);
+  if (!normalized) return { ok: true, value: null };
+  const parsed = z.string().email().max(254).safeParse(normalized);
+  if (!parsed.success) {
+    return { ok: false, error: "Enter a valid institutional email address" };
+  }
+  const atIndex = normalized.lastIndexOf("@");
+  const domain = normalized.slice(atIndex + 1);
+  const allowed = permittedDomains
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ""))
+    .filter(Boolean);
+  if (!allowed.includes(domain)) {
+    return {
+      ok: false,
+      error: `Institutional email must belong to ${allowed.map((d) => `@${d}`).join(", ")}`,
+    };
+  }
+  return { ok: true, value: normalized };
+}
+
+export const profileUpdateSchema = z.object({
+  name: z.string().trim().min(1, "Display name is required").max(100),
+  phone: profilePhoneSchema,
+  institutionalEmail: z
+    .string()
+    .trim()
+    .max(254)
+    .nullable()
+    .optional(),
+});
+
+export type ProfileCompletionItem = {
+  key: string;
+  label: string;
+  complete: boolean;
+};
+
+export function computeProfileCompletion(profile: {
+  name?: string | null;
+  hasAvatar?: boolean;
+  phone?: string | null;
+  institutionalEmail?: string | null;
+  institutionalEmailVerifiedAt?: string | Date | null;
+}) {
+  const items: ProfileCompletionItem[] = [
+    {
+      key: "name",
+      label: "Display name set",
+      complete: Boolean(profile.name?.trim()),
+    },
+    {
+      key: "avatar",
+      label: "Profile picture uploaded",
+      complete: Boolean(profile.hasAvatar),
+    },
+    {
+      key: "institutionalEmail",
+      label: "Institutional email added",
+      complete: Boolean(normalizeEmail(profile.institutionalEmail)),
+    },
+    {
+      key: "institutionalEmailVerified",
+      label: "Institutional email verified",
+      complete: Boolean(
+        normalizeEmail(profile.institutionalEmail) &&
+          profile.institutionalEmailVerifiedAt,
+      ),
+    },
+  ];
+  const completedCount = items.filter((i) => i.complete).length;
+  return {
+    completedCount,
+    totalCount: items.length,
+    percent: Math.round((completedCount / items.length) * 100),
+    items,
+  };
+}

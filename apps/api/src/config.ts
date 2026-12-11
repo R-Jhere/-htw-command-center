@@ -11,6 +11,23 @@ export function parseSessionHours(raw?: string): number {
   return hours;
 }
 
+export function parseInstitutionalDomains(raw?: string): string[] {
+  if (raw === undefined || raw.trim() === "") return ["gehu.ac.in"];
+  const domains = raw
+    .split(",")
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ""))
+    .filter(Boolean);
+  if (!domains.length) return ["gehu.ac.in"];
+  for (const domain of domains) {
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(domain)) {
+      throw new Error(
+        `INSTITUTIONAL_EMAIL_DOMAINS contains invalid domain "${domain}"`,
+      );
+    }
+  }
+  return [...new Set(domains)];
+}
+
 export function validateRuntimeConfig(env: RuntimeEnv): void {
   const errors: string[] = [];
 
@@ -27,6 +44,12 @@ export function validateRuntimeConfig(env: RuntimeEnv): void {
 
   try {
     parseSessionHours(env.SESSION_HOURS);
+  } catch (err) {
+    errors.push((err as Error).message);
+  }
+
+  try {
+    parseInstitutionalDomains(env.INSTITUTIONAL_EMAIL_DOMAINS);
   } catch (err) {
     errors.push((err as Error).message);
   }

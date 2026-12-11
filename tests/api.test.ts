@@ -3,6 +3,7 @@ import request from "supertest";
 import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { app } from "../apps/api/src/app";
 import { db } from "../apps/api/src/db";
 const enabled = process.env.RUN_INTEGRATION === "1";
@@ -1232,6 +1233,327 @@ describe.skipIf(!enabled)(
         process.env.APP_ORIGIN = savedOrigin;
       }
     });
+
+    it("supports organizer profile updates, institutional email validation, duplicate blocking, and privilege escalation protection", async () => {
+      const organizerEmail = `org-${randomUUID()}@example.invalid`;
+      const teammateEmail = `org2-${randomUUID()}@example.invalid`;
+      const pwHash = await bcrypt.hash(password, 4);
+      const organizer = await db.user.create({
+        data: {
+          name: "Profile Organizer",
+          email: organizerEmail,
+          passwordHash: pwHash,
+          memberships: {
+            create: {
+              eventId,
+              roles: ["Volunteer"],
+              departmentIds: [departmentId],
+            },
+          },
+        },
+      });
+      const teammate = await db.user.create({
+        data: {
+          name: "Campus Colleague",
+          email: teammateEmail,
+          passwordHash: pwHash,
+          memberships: {
+            create: {
+              eventId,
+              roles: ["Viewer"],
+              departmentIds: [],
+            },
+          },
+        },
+      });
+
+      const orgAgent = request.agent(app);
+      const orgLogin = await orgAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: organizerEmail, password });
+      expect(orgLogin.status).toBe(200);
+      const orgCsrf = orgLogin.body.csrfToken;
+
+      const mateAgent = request.agent(app);
+      const mateLogin = await mateAgent
+        .post("/api/v1/auth/login")
+        .set("Origin", origin)
+        .send({ email: teammateEmail, password });
+      expect(mateLogin.status).toBe(200);
+      const mateCsrf = mateLogin.body.csrfToken;
+
+      // View own profile & verify login email is preserved and departments hydrated.
+      const meRes = await orgAgent.get("/api/v1/auth/me");
+      expect(meRes.status).toBe(200);
+      expect(meRes.body.user.email).toBe(organizerEmail);
+      expect(meRes.body.memberships[0].departments[0].id).toBe(departmentId);
+
+      // Update profile with mixed-case institutional email + optional phone.
+      const updateRes = await orgAgent
+        .patch("/api/v1/profile")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", orgCsrf)
+        .send({
+          name: "Profile Organizer Updated",
+          phone: "+91 98765 43210",
+          institutionalEmail: " Student.240111260@GEHU.AC.IN ",
+        });
+      expect(updateRes.status).toBe(200);
+      expect(updateRes.body.user.name).toBe("Profile Organizer Updated");
+      expect(updateRes.body.user.email).toBe(organizerEmail);
+      expect(updateRes.body.user.institutionalEmail).toBe(
+        "student.240111260@gehu.ac.in",
+      );
+      expect(updateRes.body.user.institutionalEmailVerifiedAt).toBeNull();
+      expect(updateRes.body.user.profileCompletion.percent).toBe(50);
+
+      // Non-institutional email is rejected.
+      const badDomain = await orgAgent
+        .patch("/api/v1/profile")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", orgCsrf)
+        .send({
+          name: "Profile Organizer Updated",
+          institutionalEmail: "someone@gmail.com",
+        });
+      expect(badDomain.status).toBe(400);
+
+      // Duplicate institutional email across accounts is rejected with 409.
+      const dupRes = await mateAgent
+        .patch("/api/v1/profile")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", mateCsrf)
+        .send({
+          name: "Campus Colleague",
+          institutionalEmail: "STUDENT.240111260@gehu.ac.in",
+        });
+      expect(dupRes.status).toBe(409);
+
+      // Self-escalation via roles, departmentIds, email, or institutionalEmailVerifiedAt is blocked.
+      for (const payload of [
+        { name: "Hacker", roles: ["Super Admin"] },
+        { name: "Hacker", departmentIds: [otherDepartmentId] },
+        { name: "Hacker", email: "newlogin@gehu.ac.in" },
+        {
+          name: "Hacker",
+          institutionalEmailVerifiedAt: new Date().toISOString(),
+        },
+      ]) {
+        const res = await orgAgent
+          .patch("/api/v1/profile")
+          .set("Origin", origin)
+          .set("X-CSRF-Token", orgCsrf)
+          .send(payload);
+        expect(res.status).toBe(403);
+      }
+
+      // Changing institutional email clears a pre-existing verification timestamp; changing only name preserves it.
+      const verifiedAt = new Date("2026-12-10T10:00:00Z");
+      await db.user.update({
+        where: { id: organizer.id },
+        data: { institutionalEmailVerifiedAt: verifiedAt },
+      });
+      const keepVerified = await orgAgent
+        .patch("/api/v1/profile")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", orgCsrf)
+        .send({
+          name: "Profile Name Only",
+          phone: "+91 98765 43210",
+          institutionalEmail: "student.240111260@gehu.ac.in",
+        });
+      expect(keepVerified.status).toBe(200);
+      expect(keepVerified.body.user.institutionalEmailVerifiedAt).toBe(
+        verifiedAt.toISOString(),
+      );
+      const resetVerified = await orgAgent
+        .patch("/api/v1/profile")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", orgCsrf)
+        .send({
+          name: "Profile Name Only",
+          institutionalEmail: `student.${organizer.id.slice(0, 6)}@gehu.ac.in`,
+        });
+      expect(resetVerified.status).toBe(200);
+      expect(resetVerified.body.user.institutionalEmailVerifiedAt).toBeNull();
+
+      // Verify Viewer cannot view user directory or another user's avatar.
+      expect((await mateAgent.get(base() + "/users")).status).toBe(403);
+      expect(
+        (
+          await mateAgent.get(
+            base() + `/users/${organizer.id}/avatar`,
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await mateAgent
+            .delete(base() + `/users/${organizer.id}/avatar`)
+            .set("Origin", origin)
+            .set("X-CSRF-Token", mateCsrf)
+        ).status,
+      ).toBe(403);
+      expect(teammate.id).toBeTruthy();
+    });
+
+    it("enforces secure private avatar upload, content verification, replacement cleanup, and storage isolation", async () => {
+      const pngBuf = Buffer.alloc(32);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(
+        pngBuf,
+        0,
+      );
+      pngBuf.writeUInt32BE(13, 8);
+      pngBuf.write("IHDR", 12, "ascii");
+      pngBuf.writeUInt32BE(64, 16);
+      pngBuf.writeUInt32BE(64, 20);
+      pngBuf[24] = 8;
+      pngBuf[25] = 2;
+
+      const jpegBuf = Buffer.from([
+        0xff, 0xd8,
+        0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00,
+        0xff, 0xd9,
+      ]);
+
+      const smallPng = Buffer.from(pngBuf);
+      smallPng.writeUInt32BE(16, 16);
+      smallPng.writeUInt32BE(16, 20);
+
+      // Reject forged HTML/SVG/undersized uploads.
+      const fakePng = await admin
+        .post("/api/v1/profile/avatar")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .attach("avatar", Buffer.from("<html><script>alert(1)</script></html>"), {
+          filename: "evil.png",
+          contentType: "image/png",
+        });
+      expect(fakePng.status).toBe(400);
+
+      const svgUpload = await admin
+        .post("/api/v1/profile/avatar")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .attach("avatar", Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>"), {
+          filename: "evil.svg",
+          contentType: "image/svg+xml",
+        });
+      expect(svgUpload.status).toBe(400);
+
+      const tinyUpload = await admin
+        .post("/api/v1/profile/avatar")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .attach("avatar", smallPng, {
+          filename: "tiny.png",
+          contentType: "image/png",
+        });
+      expect(tinyUpload.status).toBe(400);
+
+      // Upload valid PNG avatar and verify headers + private disk storage + no avatarKey leak.
+      const up1 = await admin
+        .post("/api/v1/profile/avatar")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .attach("avatar", pngBuf, {
+          filename: "avatar.png",
+          contentType: "image/png",
+        });
+      expect(up1.status).toBe(200);
+      expect(up1.body.user.hasAvatar).toBe(true);
+      expect(up1.body.user.avatarKey).toBeUndefined();
+      const adminId = up1.body.user.id as string;
+
+      const adminDb1 = await db.user.findUniqueOrThrow({
+        where: { id: adminId },
+        select: { avatarKey: true, avatarMimeType: true },
+      });
+      expect(adminDb1.avatarKey).toBeTruthy();
+      expect(adminDb1.avatarMimeType).toBe("image/png");
+      const storageRoot = path.resolve(
+        process.env.PRIVATE_STORAGE_PATH || ".data/documents",
+      );
+      const avatarDir = process.env.AVATAR_STORAGE_PATH
+        ? path.resolve(process.env.AVATAR_STORAGE_PATH)
+        : path.resolve(storageRoot, "..", "avatars");
+      expect(existsSync(path.join(avatarDir, adminDb1.avatarKey!))).toBe(true);
+
+      const read1 = await admin.get("/api/v1/profile/avatar");
+      expect(read1.status).toBe(200);
+      expect(read1.headers["content-type"]).toContain("image/png");
+      expect(read1.headers["x-content-type-options"]).toBe("nosniff");
+      expect(Buffer.compare(read1.body, pngBuf)).toBe(0);
+
+      // Arbitrary key / document ID cannot be read via avatar endpoints.
+      const arbitraryKeyRes = await admin.get(
+        base() + `/users/${adminDb1.avatarKey}/avatar`,
+      );
+      expect(arbitraryKeyRes.status).toBe(404);
+
+      // Replace avatar with JPEG and verify superseded PNG is removed from disk.
+      const up2 = await admin
+        .post("/api/v1/profile/avatar")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .attach("avatar", jpegBuf, {
+          filename: "avatar.jpg",
+          contentType: "image/jpeg",
+        });
+      expect(up2.status).toBe(200);
+      const adminDb2 = await db.user.findUniqueOrThrow({
+        where: { id: adminId },
+        select: { avatarKey: true, avatarMimeType: true },
+      });
+      expect(adminDb2.avatarKey).not.toBe(adminDb1.avatarKey);
+      expect(adminDb2.avatarMimeType).toBe("image/jpeg");
+      expect(existsSync(path.join(avatarDir, adminDb1.avatarKey!))).toBe(false);
+      expect(existsSync(path.join(avatarDir, adminDb2.avatarKey!))).toBe(true);
+
+      // Audit logs record avatar update without leaking avatarKey.
+      const logs = await admin.get(base() + "/activity?module=profile");
+      expect(logs.status).toBe(200);
+      expect(
+        logs.body.items.some((l: any) => l.action === "avatar updated"),
+      ).toBe(true);
+      expect(JSON.stringify(logs.body.items)).not.toContain(adminDb2.avatarKey!);
+
+      // Remove avatar and confirm file deleted and GET returns 404.
+      const del = await admin
+        .delete("/api/v1/profile/avatar")
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf);
+      expect(del.status).toBe(200);
+      expect(del.body.user.hasAvatar).toBe(false);
+      expect(existsSync(path.join(avatarDir, adminDb2.avatarKey!))).toBe(false);
+      expect((await admin.get("/api/v1/profile/avatar")).status).toBe(404);
+
+      // Admin can upload and remove another event member's avatar via /events/:eventId/users/:id/avatar.
+      const memberRes = await db.membership.findFirstOrThrow({
+        where: { eventId, NOT: { userId: adminId } },
+      });
+      const adminUploadMember = await admin
+        .post(base() + `/users/${memberRes.userId}/avatar`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf)
+        .attach("avatar", pngBuf, {
+          filename: "member.png",
+          contentType: "image/png",
+        });
+      expect(adminUploadMember.status).toBe(200);
+      expect(adminUploadMember.body.user.hasAvatar).toBe(true);
+      const adminReadMember = await admin.get(
+        base() + `/users/${memberRes.userId}/avatar`,
+      );
+      expect(adminReadMember.status).toBe(200);
+      const adminDeleteMember = await admin
+        .delete(base() + `/users/${memberRes.userId}/avatar`)
+        .set("Origin", origin)
+        .set("X-CSRF-Token", adminCsrf);
+      expect(adminDeleteMember.status).toBe(200);
+    });
+
     it("supports shared campus-NAT logins while rate-limiting single-account brute force, distributed spraying, and invalid invitations", async () => {
       const hash = await bcrypt.hash(password, 4);
       const targetEmail = `target-${randomUUID()}@example.invalid`;
